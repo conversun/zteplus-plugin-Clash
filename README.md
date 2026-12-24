@@ -1,8 +1,8 @@
-# 岚路 · LanRoute
+# ZTEPlus Clash · 岚路 LanRoute
 
-[下载 ARM64 安装包](https://github.com/yfl520/zteplus-plugin-lanroute/releases/latest/download/lanroute-arm64.rpkg) · [发行说明与校验文件](https://github.com/yfl520/zteplus-plugin-lanroute/releases/latest) · [签名公钥](lanroute.pub) · [更新记录](CHANGELOG.md)
+[下载 ARM64 安装包](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest/download/lanroute-arm64.rpkg) · [发行说明与校验文件](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest) · [签名公钥](lanroute.pub) · [更新记录](CHANGELOG.md)
 
-岚路是独立开发的 ZTEPlus 社区插件。通过路由器统一管理多个订阅，按域名、应用策略组或设备 IPv4 选择 TCP 出口。首次使用保持直连，自动检测和自动更新均由用户选择开启。
+岚路是支持 Clash / Mihomo 订阅的 ZTEPlus 社区插件，独立于 ZTEPlus 和 Mihomo 官方项目。通过路由器统一管理多个订阅，按域名、应用策略组或设备 IPv4 选择 TCP 出口。首次使用保持直连，自动检测和自动更新均由用户选择开启。
 
 ![岚路总览，使用模拟数据](docs/preview.png)
 
@@ -12,11 +12,11 @@
 
 面向 ZTEPlus 2.0.3 和 ARM64 路由器的独立 RPKG 插件，目标机型为中兴问天 BE6800 Pro+。复用 [Mihomo v1.19.35 出站组件](https://github.com/MetaCubeX/mihomo/tree/v1.19.35/adapter/outbound)、[miekg/dns](https://github.com/miekg/dns) 和 [ZTEPlus RPKG v1](https://github.com/MiohalationM/zteplus/blob/main/docs/design/RPKG-V1.md)。使用宿主的主题、导航、反代和网络接入机制。包内未预置订阅。
 
-仅支持按域名接管 IPv4 TCP。请在可信局域网操作，订阅地址和节点配置在本机保存，未额外加密。截图使用模拟数据。当前公开版已完成本地测试，真机长期运行与卸载恢复仍待验证。
+本插件使用 Mihomo 出站组件，按域名接管 IPv4 TCP。仅导入 YAML 的顶层 `proxies`，策略组和规则在岚路中单独配置。请在可信局域网操作，订阅地址和节点配置在本机保存，未额外加密。截图使用模拟数据。当前公开版已完成本地测试，真机长期运行与卸载恢复仍待验证。
 
 ## 核验发行包
 
-在社区市场查找 `yfl520/zteplus-plugin-lanroute`，或下载正式 Release 中的 `lanroute-arm64.rpkg`、`lanroute.pub` 和 `SHA256SUMS.txt`。确认公钥与本仓库一致，再在面板核对签名状态。公钥原始字节的 SHA-256 指纹如下。
+在社区市场查找 `yfl520/zteplus-plugin-Clash`，或下载正式 Release 中的 `lanroute-arm64.rpkg`、`lanroute.pub` 和 `SHA256SUMS.txt`。确认公钥与本仓库一致，再在面板核对签名状态。公钥原始字节的 SHA-256 指纹如下。
 
 ```text
 1ab972a81cc28a6baa39af1eddaa16117d8685f0e20088aa57392e5a7085efd3

@@ -96,7 +96,7 @@ def archive(version):
     paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png"))
     with zipfile.ZipFile(OUT / f"lanroute-{version}-source.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(paths):
-            z.write(f, "zteplus-plugin-lanroute/" + f.as_posix())
+            z.write(f, "zteplus-plugin-Clash/" + f.as_posix())
 
 
 if __name__ == "__main__":
