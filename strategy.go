@@ -1,0 +1,314 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	C "github.com/metacubex/mihomo/constant"
+)
+
+// A display name is unique only within its subscription.
+type pick struct{ Source, Name string }
+type plan struct {
+	Groups  map[string]pick
+	Devices map[string]pick
+	Auto    string
+	Backup  pick
+}
+type category struct{ ID, Title, Domains string }
+
+var categories = []category{
+	{"google", "Google", "google.com googleapis.com googleusercontent.com gstatic.com ggpht.com googlesyndication.com google.co.jp google.com.hk google.dev googleblog.com googleadservices.com gmail.com goo.gl g.co withgoogle.com android.com android.dev blogspot.com blogger.com firebaseio.com firebaseapp.com web.app"},
+	{"ai", "AI 服务", "openai.com chatgpt.com oaistatic.com oaiusercontent.com openai.org anthropic.com claude.ai claude.com claudeusercontent.com perplexity.ai poe.com cursor.com cursor.sh x.ai grok.com gemini.google gemini.google.com aistudio.google.com generativelanguage.googleapis.com githubcopilot.com huggingface.co hf.co huggingfaceusercontent.com"},
+	{"media", "影音娱乐", "youtube.com youtube-nocookie.com youtu.be ytimg.com yt.be googlevideo.com youtubei.googleapis.com youtube.googleapis.com netflix.com netflix.net nflxso.net nflxvideo.net nflximg.net nflxext.com nflximg.com disneyplus.com disney-plus.net dssott.com bamgrid.com spotify.com scdn.co spotifycdn.com soundcloud.com sndcdn.com twitch.tv ttvnw.net vimeo.com vimeocdn.com"},
+	{"games", "游戏平台", "steampowered.com steamcommunity.com steamstatic.com steamcontent.com steamgames.com epicgames.com unrealengine.com xboxlive.com xbox.com playstation.com playstation.net nintendo.com battle.net blizzard.com"},
+	{"dev", "开发工具", "github.com github.io githubassets.com githubusercontent.com ghcr.io github.dev gitlab.com docker.io docker.com dockerstatic.com registry.k8s.io pkg.go.dev golang.org go.dev stackoverflow.com stackexchange.com npmjs.com jsdelivr.net"},
+	{"social", "社交消息", "x.com twitter.com t.co twimg.com facebook.com fbcdn.net fb.com instagram.com cdninstagram.com threads.net threads.com whatsapp.net whatsapp.com messenger.com discord.com discord.gg discordapp.com discordapp.net reddit.com redd.it redditmedia.com redditstatic.com telegram.org t.me telegra.ph telegram.me telesco.pe signal.org"},
+}
+
+func (s settings) primary() pick { return pick{s.ID, s.Policy.Choice} }
+func (s settings) lookup(p pick) node {
+	if p.Source == "" || p.Name == "" {
+		return nil
+	}
+	src, ok := s.find(p.Source)
+	if !ok {
+		return nil
+	}
+	return src.get(p.Name)
+}
+func (p plan) targets() map[pick]bool {
+	out := map[pick]bool{}
+	for _, v := range p.Groups {
+		out[v] = true
+	}
+	for _, v := range p.Devices {
+		if v != (pick{}) {
+			out[v] = true
+		}
+	}
+	if p.Auto != "" {
+		out[p.Backup] = true
+	}
+	return out
+}
+func (p plan) references(id string) bool {
+	for k := range p.targets() {
+		if k.Source == id {
+			return true
+		}
+	}
+	return false
+}
+func (s settings) validatePlan() error {
+	p := s.Plan
+	if len(p.Devices) > 32 {
+		return errors.New("设备规则最多 32 条")
+	}
+	for ip := range p.Devices {
+		a, e := netip.ParseAddr(ip)
+		if e != nil || !a.Is4() || !a.IsPrivate() {
+			return errors.New("请填写设备的局域网 IPv4 地址")
+		}
+	}
+	for id := range p.Groups {
+		found := false
+		for _, g := range categories {
+			if id == g.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return errors.New("未知应用分组")
+		}
+	}
+	if p.Auto != "" {
+		if (p.Auto != "fallback" && p.Auto != "fastest") || s.Policy.Choice == "" || s.primary() == p.Backup {
+			return errors.New("请为自动选择配置不同的主节点和备用节点")
+		}
+	} else if p.Backup != (pick{}) {
+		return errors.New("关闭自动选择后请清空备用节点")
+	}
+	targets := p.targets()
+	if s.lookup(s.primary()) != nil {
+		delete(targets, s.primary())
+	}
+	if len(targets) > 8 {
+		return errors.New("为控制内存，策略最多引用 8 个不同的额外节点")
+	}
+	for v := range targets {
+		if s.lookup(v) == nil {
+			return errors.New("策略引用的节点将不可用，请先调整应用、设备或备用节点设置")
+		}
+	}
+	return nil
+}
+
+type matcher struct {
+	rules      ruleset
+	categories map[string]string
+}
+
+func compile(p policy, plan plan) (matcher, error) {
+	r, e := rules(p.Builtin, p.More, p.Except)
+	if e != nil {
+		return matcher{}, e
+	}
+	out := matcher{r, map[string]string{}}
+	for _, group := range categories {
+		if _, ok := plan.Groups[group.ID]; !ok {
+			continue
+		}
+		for _, domain := range strings.Fields(group.Domains) {
+			out.categories[domain] = group.ID
+			if _, set := r[domain]; !set {
+				r[domain] = true
+			}
+		}
+	}
+	return out, nil
+}
+func (m matcher) group(name string) string {
+	for name != "" {
+		if id, ok := m.categories[name]; ok {
+			return id
+		}
+		_, name, _ = strings.Cut(name, ".")
+	}
+	return ""
+}
+
+// A device override takes effect only after a domain has matched the DNS policy.
+func (p plan) route(client, group string, fallback pick) (pick, string) {
+	if dst, ok := p.Devices[client]; ok {
+		return dst, "设备规则"
+	}
+	if dst, ok := p.Groups[group]; ok {
+		for _, g := range categories {
+			if g.ID == group {
+				return dst, g.Title
+			}
+		}
+	}
+	return fallback, "默认出口"
+}
+
+type health struct {
+	Selected                     pick
+	Checked, PrimaryMS, BackupMS int64
+	Reason                       string
+}
+type engine struct {
+	primary  pick
+	plan     plan
+	matcher  matcher
+	adapters map[pick]C.ProxyAdapter
+	status   atomic.Pointer[health]
+	stop     context.CancelFunc
+}
+
+func (e *engine) close() {
+	if e == nil {
+		return
+	}
+	if e.stop != nil {
+		e.stop()
+	}
+	for _, proxy := range e.adapters {
+		_ = proxy.Close()
+	}
+}
+func (s *live) close() {
+	if s == nil {
+		return
+	}
+	if s.engine != nil {
+		s.engine.close()
+	} else if s.proxy != nil {
+		_ = s.proxy.Close()
+	}
+}
+func (a *app) build(s settings) (*live, error) {
+	m, err := compile(s.Policy, s.Plan)
+	if err != nil {
+		return nil, err
+	}
+	next := &live{routes: m.rules}
+	hasProxy := false
+	for _, v := range m.rules {
+		hasProxy = hasProxy || v
+	}
+	if s.Policy.Enabled && !hasProxy {
+		return nil, errors.New("请先选择分流域名")
+	}
+	if s.Policy.Enabled && s.Policy.Choice == "" {
+		return nil, errors.New("请先导入并选择节点")
+	}
+	e := &engine{primary: s.primary(), plan: s.Plan, matcher: m, adapters: make(map[pick]C.ProxyAdapter)}
+	e.status.Store(&health{Selected: e.primary, Reason: "使用主节点"})
+	next.engine = e
+	targets := s.Plan.targets()
+	if s.Policy.Choice != "" {
+		targets[e.primary] = true
+	}
+	for v := range targets {
+		n := s.lookup(v)
+		if n == nil {
+			e.close()
+			return nil, errors.New("请先选择可用节点")
+		}
+		proxy, err := makeProxy(n, a.dial)
+		if err != nil {
+			e.close()
+			return nil, err
+		}
+		if s.Policy.Enabled {
+			e.adapters[v] = proxy
+		} else {
+			_ = proxy.Close()
+		}
+	}
+	next.proxy = e.adapters[e.primary]
+	return next, nil
+}
+func decide(mode string, main, backup pick, old pick, x, y int64) health {
+	h := health{Selected: main, Checked: time.Now().Unix(), PrimaryMS: x, BackupMS: y, Reason: "使用主节点"}
+	switch {
+	case x < 0 && y < 0:
+		h.Selected = old
+		h.Reason = "两端检测均失败，保留上次出口"
+	case x < 0:
+		h.Selected = backup
+		h.Reason = "主节点检测失败，已用备用"
+	case y < 0:
+		h.Reason = "备用节点检测失败，使用主节点"
+	case mode == "fastest":
+		if (old == backup && x+50 > y) || y+50 <= x {
+			h.Selected = backup
+		}
+		h.Reason = "延迟优选 · " + map[bool]string{true: "备用节点", false: "主节点"}[h.Selected == backup]
+	}
+	return h
+}
+func (a *app) watch(ctx context.Context, e *engine, main, backup node) {
+	// Probe copies use their own adapters. Never publish a result after cancellation.
+	measure := func(n node) int64 {
+		r, err := a.monitorProbe(ctx, n)
+		if err != nil {
+			return -1
+		}
+		return r["Millis"]
+	}
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		x := measure(main)
+		if ctx.Err() != nil {
+			return
+		}
+		y := measure(backup)
+		if ctx.Err() != nil {
+			return
+		}
+		next := decide(e.plan.Auto, e.primary, e.plan.Backup, e.status.Load().Selected, x, y)
+		e.status.Store(&next)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(3 * time.Minute):
+		}
+	}
+}
+func (a *app) health() *health {
+	st := a.current.Load()
+	if st == nil || st.engine == nil || st.proxy == nil || st.engine.plan.Auto == "" {
+		return nil
+	}
+	return st.engine.status.Load()
+}
+func (a *app) connect(ctx context.Context, s *live, client, host string, port uint16) (net.Conn, string, string, bool, error) {
+	proxy := s.proxy
+	route := "默认出口"
+	if e := s.engine; e != nil {
+		dst, kind := e.plan.route(client, e.matcher.group(host), e.status.Load().Selected)
+		route = kind
+		if dst == (pick{}) {
+			c, err := a.dial.DialContext(ctx, "tcp4", net.JoinHostPort(host, strconv.Itoa(int(port))))
+			return c, "直连", route, true, err
+		}
+		proxy = e.adapters[dst]
+	}
+	if proxy == nil {
+		return nil, "", route, false, errors.New("出口不可用")
+	}
+	c, err := proxy.DialContext(ctx, &C.Metadata{Host: host, DstPort: port, NetWork: C.TCP, Type: C.REDIR})
+	return c, proxy.Name(), route, false, err
+}

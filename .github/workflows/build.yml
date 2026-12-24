@@ -1,0 +1,71 @@
+name: ARM64 package
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - name: Check out LanRoute
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check out the RPKG toolchain
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MiohalationM/zteplus
+          ref: 0dc6135decd1bb24bc49108fb04fad96b40e49e2
+          path: zteplus
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: |
+            plugin/go.sum
+            zteplus/src/zteplus/go.sum
+      - name: Check code and test concurrency
+        run: |
+          bash -n package/bin/run.sh
+          node --check package/assets/app.js
+          go vet ./...
+          go test -race -count=1 ./...
+      - name: Build and check unsigned ARM64 package
+        run: python3 build.py --source-zip
+      - name: Save test artifacts
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lanroute-arm64-unsigned
+          path: plugin/dist/unsigned/
+          if-no-files-found: error
+          retention-days: 7
+      - name: Verify published files against the pinned publisher key
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir published --pattern lanroute-arm64.rpkg --pattern lanroute.pub --pattern SHA256SUMS.txt
+          cmp lanroute.pub published/lanroute.pub
+          (cd published && sha256sum --check SHA256SUMS.txt)
+          python3 -I ../zteplus/tools/verify_rpkg.py --in published/lanroute-arm64.rpkg --pub lanroute.pub
+          python3 - <<'PY'
+          import json, os, tarfile
+          with tarfile.open("published/lanroute-arm64.rpkg") as t:
+              m = json.load(t.extractfile("manifest.json"))
+          assert m["id"] == "lanroute" and m["arch"] == "arm64"
+          assert os.environ["GITHUB_REF_NAME"] == "v" + m["version"]
+          assert m["revision"] == json.load(open("package/manifest.json"))["revision"]
+          PY
