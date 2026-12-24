@@ -92,14 +92,88 @@ const child = spawn(exe, [], {
     };
     await page.waitForSelector("#welcome");
     assert.equal(await page.isVisible("#offline"), false);
+    await click("header [data-add]");
+    await page.click("#transport summary");
+    assert.equal(await page.inputValue("#newOptions .singBoxUA"), "");
+    await page.selectOption("#newOptions .singBoxUA", "1");
+    await click("[data-kind=yaml]");
+    assert.match(await page.getAttribute("#file","accept"), /\.json/);
+    await page.setInputFiles("#file", {
+      name: "sample.json", mimeType: "application/json",
+      buffer: Buffer.from(JSON.stringify({outbounds:[
+        {type:"selector",tag:"auto",outbounds:["JSON example"]},
+        {type:"socks",tag:"JSON example",server:"example.org",server_port:1080},
+      ]})),
+    });
+    await page.waitForFunction(() => document.querySelector("#yaml").value.includes("JSON example"));
+    await click("#preview");
+    await page.waitForSelector("#commit");
+    assert.equal(await page.inputValue("#choice"), "JSON example");
+    assert.match(await page.textContent("#candidate"), /sing-box JSON/);
+    assert.match(await page.textContent("#candidate"), /跳过 1 个/);
+    await click("#commit");
+    await tab("sources");
+    assert.match(await page.textContent("#library"), /sing-box JSON/);
+    await click("#library article:first-child [data-action=remove]");
+    await click("[data-action=confirm]");
+    console.log("sing-box JSON file, skipped group, preview, save and removal OK");
+    await click("header [data-add]");
+    await click("[data-kind=yaml]");
+    await page.fill("#yaml", "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&type=xhttp&mode=stream-up&path=%2Flocal#Transport");
+    await click("#preview");
+    await page.waitForSelector("#commit");
+    assert.match(await page.textContent("#choice"), /VLESS \+ XHTTP/);
+    await click("#commit");
+    await tab("sources");
+    await click("#library article:first-child [data-action=remove]");
+    await click("[data-action=confirm]");
+    console.log("VLESS + XHTTP preview, save and removal OK");
     await add("主力");
     await page.getByText("直连中", { exact: true }).waitFor();
     await click("#toggle");
     await page.waitForSelector("#mode.green");
+    await page.click("#resources summary");
+    await page.locator("#slotUsage").getByText(/0 \/ (64|160)/).waitFor();
+    // Stall only the probe, then exercise the real pause endpoint.
+    let entered, release;
+    const probing = new Promise(r => { entered = r; });
+    const blocked = new Promise(r => { release = r; });
+    await page.route(origin + "/probe", async r => {
+      entered();
+      await blocked;
+      await r.abort().catch(() => {});
+    }, {times: 1});
+    await page.click("#testCurrent");
+    await Promise.race([
+      probing,
+      new Promise((_, reject) => {
+        setTimeout(() => reject(new Error("probe did not start")), 5000).unref();
+      }),
+    ]);
+    try {
+      await page.click("#toggle");
+      await page.getByText("直连中", {exact: true}).waitFor();
+      assert.equal(await page.isVisible("#offline"), false);
+    } finally { release(); }
+    await click("#toggle");
+    await page.waitForSelector("#mode.green");
+    console.log("Pause during pending probe and resource metrics OK");
     await tab("rules");
+    assert.equal(await page.inputValue("#ruleMode"), "community");
+    assert.match(await page.textContent("#ruleCounts"), /国内/);
+    assert.match(await page.textContent("#ruleDetail"), /13 份/);
+    await page.selectOption("#ruleMode", "");
+    assert.equal(await page.isVisible("#gamesRow"), false);
+    await page.click("#useCommunity");
+    assert.equal(await page.isChecked("#directGames"), false);
+    await page.fill("#domain", "cursor.com");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /旧版代理补充/);
+    assert.equal(await page.inputValue("#ruleMode"), "community");
     await page.fill("#domain", "www.github.com");
     await click("#check");
     await page.locator("#match").getByText("走代理").waitFor();
+    assert.match(await page.textContent("#match"), /proxy\.mrs/);
     await page.fill("#except", "www.github.com");
     await click("#check");
     await page.locator("#match").getByText("直连").waitFor();
@@ -121,6 +195,7 @@ const child = spawn(exe, [], {
     await page.check("#starsOnly");
     assert.equal(await page.locator("#list article").count(), 1);
     await tab("strategy");
+    await page.selectOption("#group-media", { index: 2 });
     await page.selectOption("#group-ai", { index: 2 });
     await click("#addDevice");
     await page.fill("#devices input", "192.168.50.23");
@@ -128,6 +203,24 @@ const child = spawn(exe, [], {
     await page.reload();
     await page.waitForSelector("#mode.green");
     await tab("rules");
+    await page.fill("#domain", "cdn.steamcontent.com");
+    await click("#check");
+    await page.locator("#match").getByText("直连").waitFor();
+    assert.doesNotMatch(await page.textContent("#match"), /影音娱乐/);
+    await page.fill("#domain", "www.youtube.com");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /影音娱乐/);
+    await page.fill("#domain", "store.steampowered.com");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /默认出口.*proxy\.mrs/);
+    await page.check("#directGames");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /直连.*category-games-!cn\.mrs/);
+    await click("#saveRules");
+    await page.reload();
+    await page.waitForSelector("#mode.green");
+    await tab("rules");
+    assert.equal(await page.isChecked("#directGames"),true);
     await page.fill("#domain", "chatgpt.com");
     await click("#check");
     await page
@@ -139,6 +232,7 @@ const child = spawn(exe, [], {
     await page.locator("#match").getByText("直连").waitFor();
     await tab("strategy");
     assert.equal(await page.inputValue("#devices input"), "192.168.50.23");
+    await page.selectOption("#group-media", { index: 0 });
     await page.selectOption("#group-ai", { index: 0 });
     await click("#devices .btn");
     await click("#savePlan");
@@ -176,6 +270,63 @@ const child = spawn(exe, [], {
     console.log(
       "Real loopback API import, rule preview/save, switching duplicate names, reload, pause, deletion, replace OK",
     );
+    await tab("rules");
+    await page.selectOption("#ruleMode", "outside");
+    assert.match(await page.textContent("#modeHelp"), /消耗代理流量/);
+    assert.equal(await page.isVisible("#builtinRow"), false);
+    await page.fill("#domain", "video.douyinvod.com");
+    await click("#check");
+    await page.locator("#match").getByText("直连").waitFor();
+    assert.match(await page.textContent("#match"), /cn\.mrs/);
+    await fit("community policy");
+    await page.screenshot({ path: "dist/rules.png", fullPage: true });
+    await page.setInputFiles("#ruleFile", {
+      name: "sample.list",
+      mimeType: "text/plain",
+      buffer: Buffer.from("DOMAIN-SUFFIX,routerdemo.example.org\nDOMAIN,entry.qq.com\nIP-CIDR,127.0.0.1/32"),
+    });
+    await page.waitForFunction(() => document.querySelector("#more").value.includes("=entry.qq.com"));
+    await click("#saveRules");
+    await page.fill("#domain", "shop.qq.com");
+    await click("#check");
+    await page.locator("#match").getByText("直连").waitFor();
+    await page.fill("#domain", "entry.qq.com");
+    await click("#check");
+    await page.locator("#match").getByText("走代理").waitFor();
+    await tab("strategy");
+    await click("#addDevice");
+    await page.fill("#devices input", "AA-BB-CC-DD-EE-FF");
+    await click("#savePlan");
+    await page.reload();
+    await page.waitForSelector("#welcome", {state:"hidden"});
+    await tab("strategy");
+    assert.equal(await page.inputValue("#devices input"), "aa:bb:cc:dd:ee:ff");
+    await tab("rules");
+    assert.equal(await page.inputValue("#ruleMode"), "outside");
+    await click("header [data-add]");
+    await click("[data-kind=yaml]");
+    await page.fill("#yaml", Buffer.from("hy2://demo@[2606:4700:4700::1111]:443#Demo-v6\ntuic://demo@node.example.org:443#Demo-quic").toString("base64"));
+    await page.click("#transport summary");
+    await page.selectOption("#newOptions .family", "prefer6");
+    await fit("download options");
+    await click("#preview");
+    assert.equal(await page.locator("#choice option").count(), 2);
+    await click("#commit");
+    await tab("nodes");
+    await page.fill("#search", "");
+    await page.uncheck("#starsOnly");
+    await page.selectOption("#familyFilter", "IPv6");
+    await page.locator("#list b").getByText("Demo-v6").waitFor();
+    assert.equal(await page.locator("#list article").count(), 1);
+    await fit("filtered IPv6 nodes");
+    await tab("sources");
+    await click("#library article:nth-child(2) [data-action=edit]");
+    assert.equal(await page.inputValue("#editOptions .family"), "prefer6");
+    await fit("edit options");
+    await click("[data-action=cancel]");
+    await page.reload();
+    await ready();
+    console.log("Rule file, MAC, new mode, Base64 QUIC and IPv6 filter OK");
     // Synthetic demonstration, only mounted in the test browser.
     const locations = [
       "香港 · 中环 01",
@@ -194,6 +345,7 @@ const child = spawn(exe, [], {
     const demoPick = (i) => ({ Source: "demo", Name: locations[i] });
     const demo = {
       Categories: categories,
+      Community: await page.evaluate(async () => (await window.ZTEPlusSDK.api("status")).Community),
       Favorites: [demoPick(0), demoPick(2), demoPick(3)],
       Plan: {
         Groups: {
@@ -228,6 +380,7 @@ const child = spawn(exe, [], {
       Current: "demo",
       Policy: {
         Choice: locations[0],
+        Mode: "community",
         Builtin: true,
         Enabled: true,
         More: "",
@@ -245,6 +398,10 @@ const child = spawn(exe, [], {
         Reason: "使用主节点",
       },
       Uptime: 19261,
+      Profile: "标准", RSS: 26*2**20, PeakRSS: 31*2**20, GoLimit: 28*2**20,
+      Capacity: 160, Slots: 12, Heap: 8388608, GC: 128,
+      Mappings: 436, MappingLimit: 5120, IdleClosed: 17,
+      Refused: 0, PoolFull: 0, DNSRetried: 12, DNSFailed: 0,
       Up: 641474560,
       Down: 4390863872,
       Active: 12,
@@ -329,6 +486,12 @@ const child = spawn(exe, [], {
     await page.screenshot({ path: "dist/nodes.png", fullPage: true });
     await tab("home");
     assert.equal(await page.isVisible("#offline"), false);
+    await page.locator("#resources:not([hidden])").waitFor();
+    if (!(await page.locator("#resources").evaluate(el => el.open)))
+      await page.click("#resources summary");
+    assert.equal(await page.textContent("#slotUsage"), "12 / 160");
+    assert.equal(await page.textContent("#peakRSS"), "31 MiB");
+    assert.equal(await page.textContent("#goLimit"), "28 MiB");
     await page.screenshot({ path: "dist/preview.png", fullPage: true });
     await click("#diagnose");
     assert.match(await page.textContent("#report"), /模拟检测成功/);

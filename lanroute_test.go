@@ -132,10 +132,31 @@ type simulated struct {
 func (d simulated) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
 	return d.conn, nil
 }
+func relayTCPPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
+	t.Helper()
+	addr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}
+	l, err := net.ListenTCP("tcp4", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	out, err := net.DialTCP("tcp4", nil, l.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { out.Close() })
+	in, err := l.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { in.Close() })
+	return out, in
+}
+
 func TestDNSAndTransparentStream(t *testing.T) {
 	a := fixture(t)
 	cat, _ := parseCatalog([]byte("proxies: [{name: demo,type: socks5,server: node.example.com,port: 1080}]"))
-	client, server := net.Pipe()
+	client, server := relayTCPPair(t)
 	defer server.Close()
 	p, e := makeProxy(cat.Items[0], simulated{conn: client})
 	if e != nil {
@@ -158,7 +179,7 @@ func TestDNSAndTransparentStream(t *testing.T) {
 	if !netip.MustParsePrefix("198.18.0.0/16").Contains(ip) {
 		t.Fatal(ip)
 	}
-	device, local := net.Pipe()
+	device, local := relayTCPPair(t)
 	defer device.Close()
 	_ = server.SetDeadline(time.Now().Add(4 * time.Second))
 	_ = device.SetDeadline(time.Now().Add(4 * time.Second))
@@ -179,11 +200,22 @@ func TestDNSAndTransparentStream(t *testing.T) {
 		t.Fatal("wrong SOCKS destination")
 	}
 	server.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
-	go device.Write([]byte("request"))
+	if _, err := device.Write([]byte("request")); err != nil {
+		t.Fatal(err)
+	}
+	if err := device.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
 	if string(read(server, 7)) != "request" {
 		t.Fatal("upload")
 	}
-	go server.Write([]byte("reply"))
+	// Some servers wait for FIN before sending any response.
+	if n, e := server.Read(make([]byte, 1)); n != 0 || e != io.EOF {
+		t.Fatalf("SOCKS endpoint did not receive FIN: n=%d err=%v", n, e)
+	}
+	if _, err := server.Write([]byte("reply")); err != nil {
+		t.Fatal(err)
+	}
 	if string(read(device, 5)) != "reply" {
 		t.Fatal("download")
 	}

@@ -1,11 +1,11 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
-
 	"io"
 	"net"
 	"net/netip"
@@ -13,21 +13,52 @@ import (
 	"sync"
 	"time"
 
+	"github.com/metacubex/sing/common/network"
 	"github.com/miekg/dns"
 )
 
-const preset = `google.com googleapis.com googleusercontent.com gstatic.com ggpht.com googlevideo.com googlesyndication.com google.co.jp google.com.hk google.dev googleblog.com googleadservices.com gmail.com goo.gl g.co youtube.com youtube-nocookie.com youtu.be ytimg.com yt.be withgoogle.com android.com android.dev blogspot.com blogger.com firebaseio.com firebaseapp.com web.app gemini.google
-github.com github.io githubassets.com githubusercontent.com githubcopilot.com ghcr.io github.dev gitlab.com huggingface.co hf.co huggingfaceusercontent.com docker.io docker.com dockerstatic.com registry.k8s.io pkg.go.dev golang.org go.dev stackoverflow.com stackexchange.com npmjs.com jsdelivr.net
-openai.com chatgpt.com oaistatic.com oaiusercontent.com openai.org anthropic.com claude.ai claude.com claudeusercontent.com perplexity.ai poe.com cursor.com cursor.sh x.ai grok.com
-x.com twitter.com t.co twimg.com facebook.com fbcdn.net fb.com instagram.com cdninstagram.com threads.net threads.com whatsapp.net whatsapp.com messenger.com discord.com discord.gg discordapp.com discordapp.net reddit.com redd.it redditmedia.com redditstatic.com twitch.tv ttvnw.net tumblr.com pinterest.com pinimg.com pixiv.net pximg.net telegram.org t.me telegra.ph telegram.me telesco.pe signal.org medium.com substack.com quora.com
-wikipedia.org wikimedia.org wiktionary.org wikidata.org archive.org vimeo.com vimeocdn.com bbc.com bbc.co.uk nyt.com nytimes.com bloomberg.com reuters.com wsj.com cnn.com dw.com voanews.com
-netflix.com netflix.net nflxso.net nflxvideo.net nflximg.net nflxext.com nflximg.com disneyplus.com disney-plus.net dssott.com bamgrid.com spotify.com scdn.co spotifycdn.com soundcloud.com sndcdn.com dropbox.com dropboxusercontent.com proton.me protonmail.com duckduckgo.com notion.so notion.site vercel.app vercel.com pages.dev`
+// Frozen 0.3.1 compatibility policy. New installations use geosite.go.
+// Share domain lists with application groups. Gaming is opt-in. Suppress
+// redundant child suffixes so a user's parent exception still wins.
+const otherDomains = "tumblr.com pinterest.com pinimg.com pixiv.net pximg.net medium.com substack.com quora.com wikipedia.org wikimedia.org wiktionary.org wikidata.org archive.org bbc.com bbc.co.uk nyt.com nytimes.com bloomberg.com reuters.com wsj.com cnn.com dw.com voanews.com dropbox.com dropboxusercontent.com proton.me protonmail.com duckduckgo.com notion.so notion.site vercel.app vercel.com pages.dev"
+
+var preset = func() string {
+	names := strings.Fields(otherDomains)
+	for _, g := range categories {
+		if g.ID != "games" {
+			names = append(names, strings.Fields(g.Domains)...)
+		}
+	}
+	set := make(domainOverrides, len(names))
+	for _, name := range names {
+		set[name] = true
+	}
+	var out []string
+	for _, name := range names {
+		_, parent, _ := strings.Cut(name, ".")
+		// pkg.go.dev was an explicit, independent rule in 0.3.1.
+		if name == "pkg.go.dev" || !set.hasSuffix(parent) {
+			out = append(out, name)
+		}
+	}
+	return strings.Join(out, " ")
+}()
+
+// Reuse the frozen list as a fallback, without overriding user rules,
+// domestic exclusions or a more specific upstream classification.
+var legacyProxy = func() domainOverrides {
+	out := domainOverrides{}
+	for name := range strings.FieldsSeq(preset) {
+		out[name] = true
+	}
+	return out
+}()
 
 func hostname(s string) bool {
 	if len(s) < 1 || len(s) > 253 {
 		return false
 	}
-	for _, part := range strings.Split(s, ".") {
+	for part := range strings.SplitSeq(s, ".") {
 		if len(part) < 1 || len(part) > 63 || part[0] == '-' || part[len(part)-1] == '-' {
 			return false
 		}
@@ -40,65 +71,178 @@ func hostname(s string) bool {
 	return true
 }
 
-type ruleset map[string]bool
+// hostname rejects IPv6 punctuation. Only a digit at both ends can be
+// an IPv4 literal, so avoid allocating a parse error for every DNS query.
+func ruleDomain(name string) bool {
+	if !hostname(name) || !strings.Contains(name, ".") {
+		return false
+	}
+	first, last := name[0], name[len(name)-1]
+	return first < '0' || first > '9' || last < '0' || last > '9' || net.ParseIP(name) == nil
+}
+
+type domainOverrides map[string]bool
+
+func (o domainOverrides) hasSuffix(name string) bool {
+	_, ok := o.find(name)
+	return ok
+}
+func (o domainOverrides) find(name string) (bool, bool) {
+	if via, ok := o["="+name]; ok {
+		return via, true
+	}
+	for name != "" {
+		if via, ok := o[name]; ok {
+			return via, true
+		}
+		_, name, _ = strings.Cut(name, ".")
+	}
+	return false, false
+}
+
+type ruleset struct {
+	overrides            domainOverrides
+	geo                  *geoIndex
+	mode                 string
+	builtin, directGames bool
+	groups               map[string]pick
+}
 
 func rules(builtin bool, more, except string) (ruleset, error) {
-	rules := ruleset{}
-	add := func(input string, do bool) error {
-		if len(input) > 16384 {
-			return errors.New("自定义规则超过 16 KiB")
+	r := ruleset{overrides: domainOverrides{}, builtin: builtin}
+	add := func(input string, via bool) error {
+		if len(input) > 65536 {
+			return errors.New("自定义规则超过 64 KiB")
 		}
 		for _, name := range strings.Fields(strings.NewReplacer(",", " ", "，", " ").Replace(input)) {
+			exact := strings.HasPrefix(name, "=")
+			name = strings.TrimPrefix(name, "=")
 			name = strings.TrimSuffix(strings.TrimPrefix(strings.ToLower(name), "*."), ".")
-			if !hostname(name) || !strings.Contains(name, ".") || net.ParseIP(name) != nil {
+			if !ruleDomain(name) {
 				return errors.New("请填域名后缀，空格或换行分隔，不要带网址、路径或 IP")
 			}
-			rules[name] = do
+			if exact {
+				name = "=" + name
+			}
+			r.overrides[name] = via
 		}
 		return nil
 	}
 	if builtin {
 		if err := add(preset, true); err != nil {
-			return nil, err
+			return ruleset{}, err
 		}
 	}
 	if err := add(more, true); err != nil {
-		return nil, err
+		return ruleset{}, err
 	}
 	if err := add(except, false); err != nil {
-		return nil, err
+		return ruleset{}, err
 	}
-	return rules, nil
-}
-func (r ruleset) match(name string) bool {
-	if !hostname(name) || net.ParseIP(name) != nil {
-		return false
-	}
-	for _, suffix := range []string{"localhost", "local", "lan", "arpa", "home", "internal", "invalid", "test", "onion"} {
-		if name == suffix || strings.HasSuffix(name, "."+suffix) {
-			return false
-		}
-	}
-	for name != "" {
-		if via, ok := r[name]; ok {
-			return via
-		}
-		_, name, _ = strings.Cut(name, ".")
-	}
-	return false
+	return r, nil
 }
 
-// Entries are not recycled while clients might still cache a synthesized answer.
+func (r ruleset) match(name string) bool {
+	via, _ := r.classify(name)
+	return via
+}
+
+func (r ruleset) classify(name string) (bool, string) {
+	if !ruleDomain(name) {
+		return false, "本地或非域名"
+	}
+	for _, suffix := range []string{"localhost", "local", "lan", "arpa", "home", "internal", "invalid", "test", "onion"} {
+		if strings.HasSuffix(name, "."+suffix) {
+			return false, "保留域名"
+		}
+	}
+	if r.geo != nil && r.geo.sets["private"].Has(name) {
+		return false, "private.mrs"
+	}
+	if via, ok := r.overrides.find(name); ok {
+		if r.geo == nil {
+			return via, "旧版或自定义规则"
+		}
+		return via, "自定义规则"
+	}
+	if r.geo == nil {
+		return false, "未匹配"
+	}
+	if r.directGames && r.geo.sets["games"].Has(name) {
+		return false, r.geo.info.Sources["games"]
+	}
+	if r.mode != "global" {
+		if r.geo.sets["cn"].Has(name) {
+			return false, "cn.mrs"
+		}
+		if r.mode == "outside" && compatibilityDirect.hasSuffix(name) {
+			return false, "旧版直连补充"
+		}
+	}
+	if _, key := r.communityGroup(name); key != "" {
+		return true, r.geo.info.Sources[key]
+	}
+	switch r.mode {
+	case "global":
+		return true, "全域名代理"
+	case "outside":
+		return true, "国内库未命中"
+	default:
+		if r.builtin {
+			if r.geo.sets["proxy"].Has(name) {
+				return true, "proxy.mrs"
+			}
+			if legacyProxy.hasSuffix(name) {
+				return true, "旧版代理补充"
+			}
+		}
+		return false, "未匹配"
+	}
+}
+
+// Only explicit application selections add routes. Group order resolves
+// overlaps such as Steam in both games and entertainment.
+func (r ruleset) communityGroup(name string) (string, string) {
+	if len(r.groups) == 0 || r.geo == nil {
+		return "", ""
+	}
+	for _, group := range groupSets {
+		if _, ok := r.groups[group.id]; !ok {
+			continue
+		}
+		if group.id == "media" && r.geo.sets["games"].Has(name) {
+			continue
+		}
+		for _, key := range group.keys {
+			if r.geo.sets[key].Has(name) {
+				return group.id, key
+			}
+		}
+	}
+	return "", ""
+}
+
+// Only unpinned mappings participate in the eviction queue. Preserve at
+// least four response TTLs before evicting even under pressure.
+const poolTarget = 4096
+const poolLimit = poolTarget + 1024 // spare capacity for bursts inside the grace period
+const fakeTTL = 15
+const mappingGrace = 4 * fakeTTL * time.Second
+
 type binding struct {
 	name string
 	ip   [4]byte
 	at   time.Time
+	pins int
+	idle *list.Element
 }
 type pool struct {
 	sync.Mutex
 	byName map[string]*binding
 	byIP   map[[4]byte]*binding
 	next   uint16
+	idle   list.List
+	full   int64
 }
 
 func (p *pool) assign(name string) ([4]byte, bool) {
@@ -114,18 +258,24 @@ func (p *pool) assign(name string) ([4]byte, bool) {
 	now := time.Now()
 	if b := p.byName[name]; b != nil {
 		b.at = now
+		if b.idle != nil {
+			p.idle.MoveToBack(b.idle)
+		}
 		return b.ip, true
 	}
-	if len(p.byName) >= 4096 {
-		for k, v := range p.byName {
-			if now.Sub(v.at) > 10*time.Minute {
-				delete(p.byName, k)
-				delete(p.byIP, v.ip)
+	// Trim at most eight entries per allocation after a burst.
+	for i := 0; i < 8 && len(p.byName) >= poolTarget; i++ {
+		head := p.idle.Front()
+		if head == nil || now.Sub(head.Value.(*binding).at) < mappingGrace {
+			if len(p.byName) >= poolLimit {
+				p.full++
+				return [4]byte{}, false
 			}
+			break
 		}
-		if len(p.byName) >= 4096 {
-			return [4]byte{}, false
-		}
+		old := p.idle.Remove(head).(*binding)
+		delete(p.byName, old.name)
+		delete(p.byIP, old.ip)
 	}
 	for {
 		p.next++
@@ -133,19 +283,42 @@ func (p *pool) assign(name string) ([4]byte, bool) {
 		if ip[3] == 0 || ip[3] == 255 || p.byIP[ip] != nil {
 			continue
 		}
-		b := &binding{name, ip, now}
+		b := &binding{name: name, ip: ip, at: now}
+		b.idle = p.idle.PushBack(b)
 		p.byIP[ip] = b
 		p.byName[name] = b
 		return ip, true
 	}
 }
-func (p *pool) lookup(ip [4]byte) string {
+func (p *pool) pin(ip [4]byte) *binding {
 	p.Lock()
 	defer p.Unlock()
-	if b := p.byIP[ip]; b != nil {
-		return b.name
+	b := p.byIP[ip]
+	if b != nil {
+		if b.idle != nil {
+			p.idle.Remove(b.idle)
+			b.idle = nil
+		}
+		b.at = time.Now()
+		b.pins++
 	}
-	return ""
+	return b
+}
+func (p *pool) unpin(b *binding) {
+	p.Lock()
+	defer p.Unlock()
+	b.pins--
+	if b.pins == 0 {
+		b.at = time.Now()
+		b.idle = p.idle.PushBack(b)
+	}
+}
+
+// ExchangeContext opens an independent connection per query. Only the
+// immutable transport configuration is shared between goroutines.
+var upstreamClients = [...]dns.Client{
+	{Net: "udp", UDPSize: 4096, Timeout: 800 * time.Millisecond},
+	{Net: "tcp", UDPSize: 4096, Timeout: 1350 * time.Millisecond},
 }
 
 func (a *app) answer(q *dns.Msg) *dns.Msg {
@@ -170,7 +343,7 @@ func (a *app) answer(q *dns.Msg) *dns.Msg {
 				res.Rcode = dns.RcodeServerFailure
 				return res
 			}
-			res.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: z.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 15}, A: net.IP(ip[:])}}
+			res.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: z.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: fakeTTL}, A: net.IP(ip[:])}}
 			a.hits.Add(1)
 			return res
 		case dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB:
@@ -178,18 +351,20 @@ func (a *app) answer(q *dns.Msg) *dns.Msg {
 		}
 	}
 	a.bypass.Add(1)
-	ctx, cancel := context.WithTimeout(context.Background(), 1300*time.Millisecond)
+	// ZTEPlus gives the plugin 1500 ms including both transports.
+	ctx, cancel := context.WithTimeout(context.Background(), 1350*time.Millisecond)
 	defer cancel()
-	for _, network := range []string{"udp", "tcp"} {
-		r, _, err := (&dns.Client{Net: network, UDPSize: 4096}).ExchangeContext(ctx, q, a.upstream)
-		if err != nil {
-			break
+	for i := range upstreamClients {
+		if i == 1 {
+			a.dnsRetried.Add(1)
 		}
-		if r.Truncated {
+		r, _, err := upstreamClients[i].ExchangeContext(ctx, q, a.upstream)
+		if err != nil || r.Truncated || r.Rcode == dns.RcodeServerFailure {
 			continue
 		}
 		return r
 	}
+	a.dnsFailed.Add(1)
 	res.Rcode = dns.RcodeServerFailure
 	return res
 }
@@ -207,13 +382,30 @@ func (a *app) ServeDNS(w dns.ResponseWriter, q *dns.Msg) {
 	}
 	_ = w.WriteMsg(r)
 }
+
+var relayBuffers = sync.Pool{New: func() any { return new([8192]byte) }}
+
+func copyRelay(dst measuredWriter, src io.Reader) {
+	buf := relayBuffers.Get().(*[8192]byte)
+	defer relayBuffers.Put(buf)
+	_, _ = io.CopyBuffer(dst, struct{ io.Reader }{src}, buf[:])
+}
+
 func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 	defer c.Close()
 	if !dest.Addr().Is4() || dest.Port() == 0 {
 		return
 	}
-	name := a.pool.lookup(dest.Addr().As4())
-	s := a.current.Load()
+	b := a.pool.pin(dest.Addr().As4())
+	if b == nil {
+		return
+	}
+	defer a.pool.unpin(b)
+	name := b.name
+	s := a.acquire()
+	if s != nil {
+		defer a.release(s)
+	}
 	if s == nil || s.proxy == nil || name == "" || !s.routes.match(name) {
 		return
 	}
@@ -238,13 +430,13 @@ func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = io.CopyBuffer(measuredWriter{remote, &f.up, up}, struct{ io.Reader }{c}, make([]byte, 8192))
-		if h, ok := remote.(interface{ CloseWrite() error }); ok {
-			_ = h.CloseWrite()
-		}
+		copyRelay(measuredWriter{remote, &f.up, up}, c)
+		// Outbound adapters may wrap the TCP connection. Forward FIN
+		// through the wrapper while leaving the response side readable.
+		_ = network.CloseWrite(remote)
 		_ = remote.SetReadDeadline(time.Now().Add(30 * time.Second))
 	}()
-	_, _ = io.CopyBuffer(measuredWriter{c, &f.down, down}, struct{ io.Reader }{remote}, make([]byte, 8192))
+	copyRelay(measuredWriter{c, &f.down, down}, remote)
 	_ = c.Close()
 	_ = remote.Close()
 	<-done
@@ -271,6 +463,7 @@ func (a *app) listen(l net.Listener) error {
 				}
 			}()
 		default:
+			a.refused.Add(1)
 			c.Close()
 			a.failed.Add(1)
 		}

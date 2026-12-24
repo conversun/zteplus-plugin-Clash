@@ -2,3 +2,4 @@
 *.png binary
 *.rpkg binary
 *.pub text eol=lf
+*.mrs binary

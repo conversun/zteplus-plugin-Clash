@@ -25,7 +25,7 @@ button {
 .working {
   cursor: progress;
 }
-.working button:not([data-tab], [data-span], #batch) {
+.working button:not([data-tab], [data-span], #batch, #toggle[data-pause="true"]) {
   pointer-events: none;
   opacity: 0.65;
 }
@@ -670,3 +670,28 @@ footer small {
     height: 27px;
   }
 }
+
+#resources summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+#resources dl {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+  gap: 12px;
+}
+#resources dt {
+  font-size: 12px;
+  opacity: 0.8;
+}
+#resources dd {
+  margin: 4px 0 0;
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+#transport summary, #rules summary {cursor:pointer; font-weight:600}
+#newOptions, .ruleUpload {margin-top:12px}
+#familyFilter, #batchRange {width:auto; max-width:100%}
+#resources summary .badge {vertical-align:middle}
+#ruleImportResult {overflow-wrap:anywhere}

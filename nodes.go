@@ -12,20 +12,24 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	O "github.com/metacubex/mihomo/adapter/outbound"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/component/ca"
 	C "github.com/metacubex/mihomo/constant"
-	"go.yaml.in/yaml/v3"
 )
 
-const maxSource = 384 << 10
+const maxSource = 2 << 20
 
 // Manual or opt-in scheduled HTTPS checks use a separate, short-lived adapter.
 func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
-	p, e := makeProxy(n, a.dial)
+	d := a.dial
+	d.family, _ = ctx.Value(probeFamily{}).(string)
+	var observed atomic.Int32
+	d.observed = &observed
+	p, e := makeProxy(n, d)
 	if e != nil {
 		return nil, e
 	}
@@ -54,23 +58,38 @@ func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
 	if _, e = io.ReadFull(link, prefix[:]); e != nil || !strings.HasPrefix(string(prefix[:]), "HTTP/1.1 204 ") {
 		return nil, errors.New("测试站点未返回 204，请尝试其他节点")
 	}
-	return map[string]int64{"Millis": time.Since(started).Milliseconds()}, nil
+	return map[string]int64{"Millis": time.Since(started).Milliseconds(), "IPVersion": int64(observed.Load())}, nil
 }
 
 type node = map[string]any
 type catalog struct {
+	SingBox bool `json:",omitempty"`
 	Items   []node
 	Skipped int
+	Notes   map[string]int `json:",omitempty"`
 }
-type serverDialer struct{ resolver *net.Resolver }
+type probeFamily struct{}
+type serverDialer struct {
+	packets  *packetSet
+	observed *atomic.Int32
+	resolver *net.Resolver
+	// Optional subscription-only route. Never passed into an outbound adapter.
+	singBoxUA bool
+	via       C.ProxyAdapter
+	redirect  string
+	family    string
+}
 
+var internet6 = netip.MustParsePrefix("2000::/3")
 var blocked = []netip.Prefix{
+	netip.MustParsePrefix("2001::/23"), netip.MustParsePrefix("2001:db8::/32"), netip.MustParsePrefix("2002::/16"), netip.MustParsePrefix("3fff::/20"),
+	netip.MustParsePrefix("192.0.2.0/24"), netip.MustParsePrefix("198.51.100.0/24"), netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("0.0.0.0/8"), netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("240.0.0.0/4"),
 }
 
 func public(a netip.Addr) bool {
 	a = a.Unmap()
-	if !a.Is4() || !a.IsGlobalUnicast() || a.IsPrivate() {
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.Zone() != "" || (a.Is6() && !internet6.Contains(a)) {
 		return false
 	}
 	for _, p := range blocked {
@@ -80,52 +99,34 @@ func public(a netip.Addr) bool {
 	}
 	return true
 }
-func (d serverDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil || !strings.HasPrefix(network, "tcp") {
-		return nil, errors.New("invalid address")
-	}
-	ips, err := d.resolver.LookupNetIP(ctx, "ip4", host)
-	if err != nil {
-		return nil, err
-	}
-	lastErr := errNoPublicIP
-	for _, ip := range ips {
-		if !public(ip) {
-			continue
+func redirectPolicy(origin, extra string) func(*http.Request, []*http.Request) error {
+	return func(r *http.Request, via []*http.Request) error {
+		if len(via) > 3 || r.URL.Scheme != "https" || r.URL.User != nil || (!strings.EqualFold(r.URL.Host, origin) && (extra == "" || !strings.EqualFold(r.URL.Host, extra))) {
+			return http.ErrUseLastResponse
 		}
-		c, e := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "tcp4", net.JoinHostPort(ip.Unmap().String(), port))
-		if e == nil {
-			return c, nil
-		}
-		lastErr = e
+		r.Header.Del("Referer")
+		return nil
 	}
-	return nil, lastErr
 }
-func (serverDialer) ListenPacket(context.Context, string, string, netip.AddrPort) (net.PacketConn, error) {
-	return nil, errors.New("TCP only")
-}
-
 func fetch(ctx context.Context, addr string, d serverDialer, quota *usage) ([]byte, error) {
 	u, err := url.Parse(addr)
 	if err != nil || u.Scheme != "https" || u.User != nil || u.Hostname() == "" || len(addr) > 4096 || u.Fragment != "" {
 		return nil, errors.New("仅支持 HTTPS 订阅地址")
 	}
 	tr := &http.Transport{DialContext: d.DialContext, TLSClientConfig: &tls.Config{RootCAs: ca.GetCertPool(), MinVersion: tls.VersionTLS12}, DisableKeepAlives: true, MaxResponseHeaderBytes: 32768}
-	client := http.Client{Transport: tr, Timeout: 16 * time.Second, CheckRedirect: func(r *http.Request, via []*http.Request) error {
-		if len(via) > 3 || r.URL.Scheme != "https" || r.URL.User != nil || !strings.EqualFold(r.URL.Host, u.Host) {
-			return http.ErrUseLastResponse
-		}
-		return nil
-	}}
+	client := http.Client{Transport: tr, Timeout: 16 * time.Second, CheckRedirect: redirectPolicy(u.Host, d.redirect)}
 	req, err := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if err != nil {
 		return nil, errors.New("订阅地址格式错误")
 	}
-	req.Header.Set("User-Agent", "clash.meta/1.19.35 (LanRoute)")
+	agent := "clash.meta/1.19.35 (LanRoute)"
+	if d.singBoxUA {
+		agent = "sing-box (LanRoute)"
+	}
+	req.Header.Set("User-Agent", agent)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, transportError(err, "直连订阅失败，请检查 HTTPS 服务或改用本地 YAML")
+		return nil, transportError(err, "订阅下载失败，请检查更新路径、HTTPS 服务或改用本地文件")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -144,7 +145,7 @@ func fetch(ctx context.Context, addr string, d serverDialer, quota *usage) ([]by
 var allowed = map[string]bool{}
 
 func init() {
-	for _, key := range strings.Fields("name type server port username password cipher uuid alterId tls servername sni alpn flow encryption network client-fingerprint fingerprint ws-opts grpc-opts reality-opts http-opts h2-opts plugin plugin-opts headers") {
+	for _, key := range strings.Fields("name type server port username password cipher uuid alterId global-padding authenticated-length tls servername sni alpn flow encryption network client-fingerprint fingerprint ws-opts grpc-opts reality-opts http-opts h2-opts xhttp-opts plugin plugin-opts headers obfs obfs-password up down token congestion-controller udp-relay-mode") {
 		allowed[key] = true
 	}
 }
@@ -157,6 +158,18 @@ func validTree(v any, level int) bool {
 		for k, val := range x {
 			k = strings.ToLower(strings.ReplaceAll(k, "_", "-"))
 			if strings.Contains(k, "certificate") || strings.Contains(k, "private-key") || strings.Contains(k, "skip-cert") || strings.Contains(k, "file") || !validTree(val, level+1) {
+				return false
+			}
+		}
+	case []string:
+		for _, item := range x {
+			if !validTree(item, level+1) {
+				return false
+			}
+		}
+	case map[string]string:
+		for k, item := range x {
+			if !validTree(k, level+1) || !validTree(item, level+1) {
 				return false
 			}
 		}
@@ -176,43 +189,78 @@ func validTree(v any, level int) bool {
 	return true
 }
 func parseCatalog(raw []byte) (catalog, error) {
-	var out catalog
+	out := catalog{Notes: map[string]int{}}
 	if len(raw) > maxSource {
-		return out, errors.New("配置超过 384 KiB，请只保留 proxies 部分")
+		return out, errors.New("订阅超过 2 MiB")
 	}
-	var doc struct{ Proxies []map[string]any }
-	if yaml.Unmarshal(raw, &doc) != nil || len(doc.Proxies) == 0 {
-		return out, errors.New("没有找到 Clash YAML 的 proxies 节点列表，暂不支持 providers 或 Base64 链接集合")
+	entries, lost, err := decodeSource(raw, &out)
+	if err != nil {
+		return out, err
 	}
-	if len(doc.Proxies) > 512 {
+	if lost > 0 {
+		out.Skipped = lost
+		out.Notes["无法解析的链接"] = lost
+	}
+	if len(entries) > maxNodes {
 		return out, errors.New("节点超过 512 个，请先精简")
 	}
 	seen := map[string]bool{}
-	for _, n := range doc.Proxies {
+	for _, n := range entries {
 		out.Skipped++
+		out.Notes["字段无效或不兼容"]++
 		kind, _ := n["type"].(string)
 		name, _ := n["name"].(string)
 		server, _ := n["server"].(string)
 		port, err := strconv.Atoi(fmt.Sprint(n["port"]))
-		if name == "" || len(name) > 180 || seen[name] || err != nil || port < 1 || port > 65535 || !hostname(server) {
+		if name == "" || len(name) > 180 || err != nil || port < 1 || port > 65535 {
 			continue
 		}
-		if ip, e := netip.ParseAddr(server); e == nil && !public(ip) {
+		if seen[name] {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["名称重复"]++
+			continue
+		}
+		if strings.HasPrefix(server, "[") && strings.HasSuffix(server, "]") {
+			server = server[1 : len(server)-1]
+		}
+		if ip, e := netip.ParseAddr(server); e == nil {
+			if !public(ip) {
+				out.Notes["字段无效或不兼容"]--
+				out.Notes["非公网地址"]++
+				continue
+			}
+			n["server"] = ip.Unmap().String()
+		} else if !hostname(server) || n["server"] != server {
 			continue
 		}
 		switch kind {
 		case "ss", "trojan", "vmess", "vless", "http", "socks5", "anytls":
+		case "hysteria2", "tuic":
+			if !validQUIC(n) {
+				continue
+			}
 		default:
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["不支持的协议"]++
 			continue
 		}
 		if plug := n["plugin"]; plug != nil && plug != "" && plug != "obfs" && plug != "v2ray-plugin" {
 			continue
 		}
-		if network := n["network"]; network != nil && network != "" && network != "ws" && network != "tcp" && network != "grpc" && network != "http" && network != "h2" {
+		if network := n["network"]; network == "xhttp" || n["xhttp-opts"] != nil {
+			if reason := checkXHTTP(n); reason != "" {
+				out.Notes["字段无效或不兼容"]--
+				out.Notes[reason]++
+				continue
+			}
+		} else if network != nil && network != "" && network != "ws" && network != "tcp" && network != "grpc" && network != "http" && network != "h2" {
 			continue
 		}
 		if n["dialer-proxy"] != nil || n["private-key"] != nil || n["certificate"] != nil {
 			continue
+		}
+		if strings.EqualFold(fmt.Sprint(n["skip-cert-verify"]), "true") {
+			out.Notes["已忽略跳过证书校验的请求"]++
 		}
 		for k := range n {
 			if !allowed[k] {
@@ -234,8 +282,17 @@ func parseCatalog(raw []byte) (catalog, error) {
 		out.Items = append(out.Items, n)
 		seen[name] = true
 		out.Skipped--
+		out.Notes["字段无效或不兼容"]--
+	}
+	if out.Notes["字段无效或不兼容"] == 0 {
+		delete(out.Notes, "字段无效或不兼容")
 	}
 	if len(out.Items) == 0 {
+		for reason, count := range out.Notes {
+			if count == out.Skipped && strings.HasPrefix(reason, "XHTTP") {
+				return out, errors.New(reason)
+			}
+		}
 		return out, errors.New("未找到支持的节点，请检查协议、名称、服务器和端口")
 	}
 	return out, nil
@@ -252,6 +309,8 @@ func makeProxy(n node, d C.Dialer) (proxy C.ProxyAdapter, err error) {
 	b := O.BasicOption{DialerForAPI: d}
 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	switch n["type"] {
+	case "hysteria2", "tuic":
+		return newQUIC(n, d)
 	case "ss":
 		var v O.ShadowSocksOption
 		if decoder.Decode(n, &v) != nil {
@@ -275,8 +334,14 @@ func makeProxy(n node, d C.Dialer) (proxy C.ProxyAdapter, err error) {
 		proxy, err = O.NewVmess(v)
 	case "vless":
 		var v O.VlessOption
+		if n["network"] == "xhttp" && checkXHTTP(n) != "" {
+			return nil, bad
+		}
 		if decoder.Decode(n, &v) != nil {
 			return nil, bad
+		}
+		if v.Network == "xhttp" {
+			limitXHTTP(&v.XHTTPOpts)
 		}
 		v.BasicOption = b
 		proxy, err = O.NewVless(v)

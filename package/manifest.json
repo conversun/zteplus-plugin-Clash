@@ -1,6 +1,6 @@
 {
- "format":1,"id":"lanroute","name":"岚路 · 全屋分流","version":"0.3.1","revision":5,
- "author":"LanRoute","description":"按域名自动分流 IPv4 TCP，支持应用策略、设备选路、主备切换、多订阅和连接管理。默认直连，需在插件内启用。重定向仅限合成地址。",
+ "format":1,"id":"lanroute","name":"岚路 · 全屋分流","version":"0.3.2","revision":13,
+ "author":"LanRoute","description":"支持 Clash 与 sing-box 节点导入，全屋 IPv4 TCP 分流，内置 MetaCubeX 社区规则，支持双栈节点、应用和设备策略。默认直连，需在插件内启用。",
  "icon":"assets/icon.svg","kind":"service","arch":"arm64","entry":"bin/run.sh","restart":"on_failure",
  "memory_mb":64,"cpu_affinity":"non_cpu0","privileged":false,
  "network":{"dns_port":1157,"redirect_tcp_port":17943,"redirect_cidrs":["198.18.0.0/16"]},

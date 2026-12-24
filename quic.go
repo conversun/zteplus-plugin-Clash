@@ -1,0 +1,442 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"sync"
+	"time"
+
+	O "github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/common/structure"
+	"github.com/metacubex/mihomo/component/resolver"
+	C "github.com/metacubex/mihomo/constant"
+)
+
+func init() { resolver.DisableIPv6 = false }
+
+func validQUIC(n node) bool {
+	if n["realm-opts"] != nil || n["ports"] != nil || n["disable-sni"] == true || n["ip"] != nil {
+		return false
+	}
+	password, _ := n["password"].(string)
+	if n["type"] == "hysteria2" {
+		obfs, _ := n["obfs"].(string)
+		secret, _ := n["obfs-password"].(string)
+		return password != "" && (obfs == "" || (obfs == "salamander" && secret != ""))
+	}
+	token, _ := n["token"].(string)
+	uuid, _ := n["uuid"].(string)
+	if token != "" {
+		return uuid == ""
+	}
+	if len(uuid) != 36 || password == "" {
+		return false
+	}
+	for i, c := range uuid {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			if c != '-' {
+				return false
+			}
+			continue
+		}
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// TUIC uses a connection pool. Track its UDP sockets explicitly so a
+// retired adapter or a one-off speed test cannot retain them indefinitely.
+type packetSet struct {
+	mu     sync.Mutex
+	live   map[*trackedPacket]bool
+	closed bool
+}
+type trackedPacket struct {
+	net.PacketConn
+	owner *packetSet
+	once  sync.Once
+	err   error
+}
+
+func (p *trackedPacket) Close() error {
+	p.once.Do(func() {
+		p.owner.mu.Lock()
+		delete(p.owner.live, p)
+		p.owner.mu.Unlock()
+		p.err = p.PacketConn.Close()
+	})
+	return p.err
+}
+func (s *packetSet) track(conn net.PacketConn) (net.PacketConn, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		conn.Close()
+		return nil, net.ErrClosed
+	}
+	if s.live == nil {
+		s.live = map[*trackedPacket]bool{}
+	}
+	p := &trackedPacket{PacketConn: conn, owner: s}
+	s.live[p] = true
+	return p, nil
+}
+func (s *packetSet) close() {
+	s.mu.Lock()
+	s.closed = true
+	var list []*trackedPacket
+	for p := range s.live {
+		list = append(list, p)
+	}
+	s.mu.Unlock()
+	for _, p := range list {
+		_ = p.Close()
+	}
+}
+
+// Resolve QUIC endpoints with the host resolver only when first used. Preserve
+// the original name for TLS and give Mihomo only filtered numeric endpoints.
+type managedQUIC struct {
+	C.ProxyAdapter
+	packets *packetSet
+}
+
+func (m *managedQUIC) Close() error {
+	m.packets.close()
+	return m.ProxyAdapter.Close()
+}
+
+type quicNode struct {
+	*O.Base
+	host       string
+	makeClient func(string) (C.ProxyAdapter, error)
+	mu         sync.Mutex
+	clients    map[netip.Addr]*quicPeer
+	retiring   map[*quicPeer]bool
+	resolve    func(context.Context, string, string) ([]netip.Addr, error)
+	preferred  netip.Addr
+	closed     bool
+}
+
+var errQUIC = errors.New("QUIC 节点参数或传输不兼容")
+
+func newQUIC(n node, d C.Dialer) (C.ProxyAdapter, error) {
+	sd, ok := d.(serverDialer)
+	if !ok {
+		return nil, errQUIC
+	}
+	return buildQUIC(n, sd, nil)
+}
+func buildQUIC(n node, sd serverDialer, transport func(serverDialer) C.Dialer) (*quicNode, error) {
+	host, _ := n["server"].(string)
+	name, _ := n["name"].(string)
+	if host == "" || !validQUIC(n) {
+		return nil, errQUIC
+	}
+	port, err := strconv.ParseUint(fmt.Sprint(n["port"]), 10, 16)
+	if err != nil || port == 0 {
+		return nil, errQUIC
+	}
+	if ip, e := netip.ParseAddr(host); e == nil && !public(ip) {
+		return nil, errNoPublicIP
+	}
+	// Give each peer its own UDP lifetime, including after DNS rotation.
+	basic := func() (O.BasicOption, *packetSet) {
+		local := sd
+		local.packets = &packetSet{}
+		if transport != nil {
+			return O.BasicOption{DialerForAPI: transport(local)}, local.packets
+		}
+		return O.BasicOption{DialerForAPI: local}, local.packets
+	}
+	kind := C.Hysteria2
+	dec := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
+	var create func(string) (C.ProxyAdapter, error)
+	if n["type"] == "hysteria2" {
+		var opt O.Hysteria2Option
+		if dec.Decode(n, &opt) != nil {
+			return nil, errQUIC
+		}
+
+		opt.SkipCertVerify = false
+		if opt.SNI == "" {
+			opt.SNI = host
+		}
+		opt.InitialStreamReceiveWindow = 128 << 10
+		opt.MaxStreamReceiveWindow = 512 << 10
+		opt.InitialConnectionReceiveWindow = 256 << 10
+		opt.MaxConnectionReceiveWindow = 2 << 20
+		opt.HandshakeTimeout = 4
+		create = func(ip string) (C.ProxyAdapter, error) {
+			v := opt
+			v.Server = ip
+			b, packets := basic()
+			v.BasicOption = b
+			p, err := O.NewHysteria2(v)
+			if err != nil {
+				packets.close()
+				return nil, err
+			}
+			return &managedQUIC{p, packets}, nil
+		}
+	} else {
+		kind = C.Tuic
+		var opt O.TuicOption
+		if dec.Decode(n, &opt) != nil {
+			return nil, errQUIC
+		}
+
+		opt.SkipCertVerify = false
+		opt.DisableSni = false
+		if opt.SNI == "" {
+			opt.SNI = host
+		}
+		opt.ReceiveWindowConn = 512 << 10
+		opt.ReceiveWindow = 2 << 20
+		opt.MaxOpenStreams = 64
+		create = func(ip string) (C.ProxyAdapter, error) {
+			v := opt
+			v.Server = ip
+			b, packets := basic()
+			v.BasicOption = b
+			p, err := O.NewTuic(v)
+			if err != nil {
+				packets.close()
+				return nil, err
+			}
+			return &managedQUIC{p, packets}, nil
+		}
+	}
+	return &quicNode{Base: O.NewBase(O.BaseOption{Name: name, Addr: net.JoinHostPort(host, fmt.Sprint(port)), Type: kind}),
+		host: host, makeClient: create, resolve: sd.addresses,
+		clients: make(map[netip.Addr]*quicPeer), retiring: make(map[*quicPeer]bool),
+	}, nil
+}
+
+// Hold a reference from the start of a dial until the resulting stream
+// closes. Retired peers are never reused or closed under a live stream.
+const maxQUICPeers = 4 // two cached peers plus space for draining streams
+
+type quicPeer struct {
+	C.ProxyAdapter
+	ip    netip.Addr
+	users int
+}
+
+type quicStream struct {
+	C.Conn
+	once  sync.Once
+	err   error
+	owner *quicNode
+	peer  *quicPeer
+}
+
+func (c *quicStream) Close() error {
+	c.once.Do(func() {
+		defer c.owner.releasePeer(c.peer, false)
+		c.err = c.Conn.Close()
+	})
+	return c.err
+}
+func (c *quicStream) CloseWrite() error {
+	if w, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return w.CloseWrite()
+	}
+	return nil
+}
+
+// Caller holds q.mu. Return any immediately disposable adapter to close
+// after unlocking. An obsolete dial cannot evict a replacement at the same IP.
+func (q *quicNode) retireLocked(p *quicPeer) *quicPeer {
+	if q.clients[p.ip] == p {
+		delete(q.clients, p.ip)
+		if q.preferred == p.ip {
+			q.preferred = netip.Addr{}
+		}
+		q.retiring[p] = true
+	}
+	if q.retiring[p] && p.users == 0 {
+		delete(q.retiring, p)
+		return p
+	}
+	return nil
+}
+func (q *quicNode) releasePeer(p *quicPeer, failed bool) {
+	q.mu.Lock()
+	p.users--
+	var dispose *quicPeer
+	if failed || q.retiring[p] {
+		dispose = q.retireLocked(p)
+	}
+	q.mu.Unlock()
+	if dispose != nil {
+		_ = dispose.Close()
+	}
+}
+
+func (q *quicNode) client(ip netip.Addr) (out *quicPeer, err error) {
+	if !public(ip) {
+		return nil, errQUIC
+	}
+	var dispose *quicPeer
+	q.mu.Lock()
+	defer func() {
+		q.mu.Unlock()
+		if recover() != nil {
+			out = nil
+			err = errQUIC
+		}
+		if dispose != nil {
+			_ = dispose.Close()
+		}
+	}()
+	if q.closed {
+		return nil, net.ErrClosed
+	}
+	if p := q.clients[ip]; p != nil {
+		p.users++
+		return p, nil
+	}
+	if len(q.clients) >= 2 || len(q.clients)+len(q.retiring) >= maxQUICPeers {
+		var victim *quicPeer
+		for _, p := range q.clients {
+			if p.ip == q.preferred {
+				continue
+			}
+			if victim == nil || p.users < victim.users || (p.users == victim.users && p.ip.Less(victim.ip)) {
+				victim = p
+			}
+		}
+		if victim == nil || (victim.users != 0 && len(q.clients)+len(q.retiring) >= maxQUICPeers) {
+			return nil, errQUIC
+		}
+		dispose = q.retireLocked(victim)
+	}
+	adapter, err := q.makeClient(ip.String())
+	if err != nil {
+		return nil, errQUIC
+	}
+	peer := &quicPeer{ProxyAdapter: adapter, ip: ip, users: 1}
+	q.clients[ip] = peer
+	return peer, nil
+}
+
+func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata) (C.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p, err := q.client(ip)
+	if err != nil {
+		return nil, err
+	}
+	keep := false
+	defer func() {
+		if !keep {
+			q.releasePeer(p, true)
+		}
+	}()
+	target := *m
+	c, err := p.DialContext(ctx, &target)
+	if err != nil {
+		if c != nil {
+			_ = c.Close()
+		}
+		return nil, err
+	}
+	q.mu.Lock()
+	closed := q.closed
+	if !closed && ctx.Err() == nil && q.clients[ip] == p {
+		q.preferred = ip
+	}
+	q.mu.Unlock()
+	if closed || ctx.Err() != nil {
+		_ = c.Close()
+		if closed {
+			return nil, net.ErrClosed
+		}
+		return nil, ctx.Err()
+	}
+	keep = true
+	return &quicStream{Conn: c, owner: q, peer: p}, nil
+}
+
+func (q *quicNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
+	q.mu.Lock()
+	first, closed := q.preferred, q.closed
+	q.mu.Unlock()
+	if closed {
+		return nil, net.ErrClosed
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	cached := first.IsValid()
+	var ips []netip.Addr
+	if !cached {
+		var err error
+		ips, err = q.resolve(ctx, q.host, "")
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, errNoPublicIP
+		}
+		first = ips[0]
+	}
+	// Reserve time for one distinct address within the caller's overall budget.
+	if _, err := netip.ParseAddr(q.host); err == nil || (!cached && len(ips) == 1) {
+		return q.dialPeer(ctx, first, m)
+	}
+	budget := 4 * time.Second
+	if until, ok := ctx.Deadline(); ok {
+		budget = min(budget, time.Until(until)/2)
+	}
+	attempt, cancel := context.WithTimeout(ctx, budget)
+	c, last := q.dialPeer(attempt, first, m)
+	cancel()
+	if last == nil {
+		return c, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if cached {
+		var err error
+		ips, err = q.resolve(ctx, q.host, "")
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, ip := range ips {
+		if ip != first {
+			return q.dialPeer(ctx, ip, m)
+		}
+	}
+	return nil, last
+}
+
+func (q *quicNode) Close() error {
+	q.mu.Lock()
+	if q.closed {
+		q.mu.Unlock()
+		return nil
+	}
+	q.closed = true
+	clients, retiring := q.clients, q.retiring
+	q.clients, q.retiring = nil, nil
+	q.preferred = netip.Addr{}
+	q.mu.Unlock()
+	for _, p := range clients {
+		_ = p.Close()
+	}
+	for p := range retiring {
+		_ = p.Close()
+	}
+	return nil
+}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 
 	"github.com/metacubex/mihomo/component/ca"
 )
@@ -15,6 +16,23 @@ import (
 // The stock firmware may have no /etc/ssl. ZTEPlus-Tool provisions its own
 // Mozilla roots here. Never accept certificates from subscription input.
 const hostCAFile = "/Plugin/zteplus/config/ca-certificates.crt"
+
+// Only infer paths for the full host's <root>/plugins/lanroute/data layout.
+// Never search plugin-writable data or use a path provided by a subscription.
+func hostBundle(dataDir string) string {
+	dir := filepath.Clean(dataDir)
+	pkg := filepath.Dir(dir)
+	plugins := filepath.Dir(pkg)
+	if !filepath.IsAbs(dir) || filepath.Base(dir) != "data" || filepath.Base(pkg) != "lanroute" || filepath.Base(plugins) != "plugins" {
+		return hostCAFile
+	}
+	return filepath.Join(filepath.Dir(plugins), "config", "ca-certificates.crt")
+}
+
+func loadRouterRoots(dataDir string) bool {
+	path := hostBundle(dataDir)
+	return loadHostRoots(path) || (path != hostCAFile && loadHostRoots(hostCAFile))
+}
 
 func loadHostRoots(path string) bool {
 	f, err := os.Open(path)
@@ -30,7 +48,7 @@ func loadHostRoots(path string) bool {
 	return ca.GetCertPool().AppendCertsFromPEM(pem)
 }
 
-var errNoPublicIP = errors.New("没有可用的公网 IPv4 地址")
+var errNoPublicIP = errors.New("没有可用的公网 IP 地址")
 
 // Never return the original URL, host, token, or server error to the UI.
 func transportError(err error, fallback string) error {
@@ -53,7 +71,7 @@ func transportError(err error, fallback string) error {
 	case errors.As(err, &dnsErr):
 		return errors.New("域名解析失败，请检查路由器 DNS 上游")
 	case errors.Is(err, errNoPublicIP):
-		return errors.New("没有可用的公网 IPv4 地址，请检查 DNS 是否返回内网或虚拟地址")
+		return errors.New("没有可用的公网 IP 地址，请检查 DNS 是否返回内网或虚拟地址")
 	case errors.Is(err, context.DeadlineExceeded) || (errors.As(err, &timeout) && timeout.Timeout()):
 		return errors.New("连接超时，请检查路由器直连网络和服务端口")
 	case errors.As(err, &opErr) && opErr.Op == "dial":

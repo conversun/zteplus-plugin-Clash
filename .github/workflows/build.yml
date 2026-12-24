@@ -27,7 +27,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: MiohalationM/zteplus
-          ref: 0dc6135decd1bb24bc49108fb04fad96b40e49e2
+          ref: 374ea90080f820ccd57a701039c206c0da0a1baa
           path: zteplus
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -40,8 +40,8 @@ jobs:
         run: |
           bash -n package/bin/run.sh
           node --check package/assets/app.js
-          go vet ./...
-          go test -race -count=1 ./...
+          go vet -mod=readonly -tags integration ./...
+          go test -mod=readonly -race -tags integration -count=1 ./...
       - name: Build and check unsigned ARM64 package
         run: python3 build.py --source-zip
       - name: Save test artifacts

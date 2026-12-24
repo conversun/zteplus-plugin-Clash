@@ -19,10 +19,12 @@ type plan struct {
 	Groups  map[string]pick
 	Devices map[string]pick
 	Auto    string
+	Minutes int
 	Backup  pick
 }
 type category struct{ ID, Title, Domains string }
 
+// Domain strings are frozen for configurations with the legacy empty Mode.
 var categories = []category{
 	{"google", "Google", "google.com googleapis.com googleusercontent.com gstatic.com ggpht.com googlesyndication.com google.co.jp google.com.hk google.dev googleblog.com googleadservices.com gmail.com goo.gl g.co withgoogle.com android.com android.dev blogspot.com blogger.com firebaseio.com firebaseapp.com web.app"},
 	{"ai", "AI 服务", "openai.com chatgpt.com oaistatic.com oaiusercontent.com openai.org anthropic.com claude.ai claude.com claudeusercontent.com perplexity.ai poe.com cursor.com cursor.sh x.ai grok.com gemini.google gemini.google.com aistudio.google.com generativelanguage.googleapis.com githubcopilot.com huggingface.co hf.co huggingfaceusercontent.com"},
@@ -73,8 +75,8 @@ func (s settings) validatePlan() error {
 	}
 	for ip := range p.Devices {
 		a, e := netip.ParseAddr(ip)
-		if e != nil || !a.Is4() || !a.IsPrivate() {
-			return errors.New("请填写设备的局域网 IPv4 地址")
+		if (e != nil || !a.Is4() || !a.IsPrivate()) && !macKey(ip) {
+			return errors.New("请填写局域网 IPv4 或用冒号、短横线分隔的 MAC 地址")
 		}
 	}
 	for id := range p.Groups {
@@ -88,6 +90,9 @@ func (s settings) validatePlan() error {
 		if !found {
 			return errors.New("未知应用分组")
 		}
+	}
+	if p.Minutes != 0 && p.Minutes != 1 && p.Minutes != 3 && p.Minutes != 5 && p.Minutes != 15 {
+		return errors.New("请选择有效的检测间隔")
 	}
 	if p.Auto != "" {
 		if (p.Auto != "fallback" && p.Auto != "fastest") || s.Policy.Choice == "" || s.primary() == p.Backup {
@@ -117,9 +122,35 @@ type matcher struct {
 }
 
 func compile(p policy, plan plan) (matcher, error) {
-	r, e := rules(p.Builtin, p.More, p.Except)
+	return compilePolicy(p, plan, true)
+}
+
+// A paused configuration still validates mode and user input. An explicit
+// /check preview always uses real indexes even while routing is paused.
+func compilePolicy(p policy, plan plan, active bool) (matcher, error) {
+	r, e := rules(p.Mode == "" && p.Builtin, p.More, p.Except)
 	if e != nil {
 		return matcher{}, e
+	}
+	switch p.Mode {
+	case "community", "outside", "global":
+		if !active {
+			return matcher{rules: r}, nil
+		}
+		catalog, err := embeddedCatalog()
+		if err != nil {
+			return matcher{}, err
+		}
+		index, err := catalog.selectSets(p, plan.Groups)
+		if err != nil {
+			return matcher{}, err
+		}
+		r.mode, r.builtin, r.groups, r.geo = p.Mode, p.Builtin, plan.Groups, index
+		r.directGames = p.DirectGames
+		return matcher{rules: r}, nil
+	case "":
+	default:
+		return matcher{}, errors.New("不支持的分流模式")
 	}
 	out := matcher{r, map[string]string{}}
 	for _, group := range categories {
@@ -128,14 +159,18 @@ func compile(p policy, plan plan) (matcher, error) {
 		}
 		for _, domain := range strings.Fields(group.Domains) {
 			out.categories[domain] = group.ID
-			if _, set := r[domain]; !set {
-				r[domain] = true
+			if _, set := r.overrides[domain]; !set {
+				r.overrides[domain] = true
 			}
 		}
 	}
 	return out, nil
 }
 func (m matcher) group(name string) string {
+	if m.rules.geo != nil {
+		group, _ := m.rules.communityGroup(name)
+		return group
+	}
 	for name != "" {
 		if id, ok := m.categories[name]; ok {
 			return id
@@ -196,13 +231,19 @@ func (s *live) close() {
 	}
 }
 func (a *app) build(s settings) (*live, error) {
-	m, err := compile(s.Policy, s.Plan)
+	m, err := compilePolicy(s.Policy, s.Plan, s.Policy.Enabled)
 	if err != nil {
 		return nil, err
 	}
 	next := &live{routes: m.rules}
-	hasProxy := false
-	for _, v := range m.rules {
+	hasProxy := m.rules.geo != nil && (m.rules.mode != "community" || m.rules.builtin)
+	for id := range m.rules.groups {
+		if id != "games" || !m.rules.directGames {
+			hasProxy = true
+			break
+		}
+	}
+	for _, v := range m.rules.overrides {
 		hasProxy = hasProxy || v
 	}
 	if s.Policy.Enabled && !hasProxy {
@@ -224,7 +265,11 @@ func (a *app) build(s settings) (*live, error) {
 			e.close()
 			return nil, errors.New("请先选择可用节点")
 		}
-		proxy, err := makeProxy(n, a.dial)
+		d := a.dial
+		if src, ok := s.find(v.Source); ok {
+			d.family = src.Options.Family
+		}
+		proxy, err := makeProxy(n, d)
 		if err != nil {
 			e.close()
 			return nil, err
@@ -257,10 +302,18 @@ func decide(mode string, main, backup pick, old pick, x, y int64) health {
 	}
 	return h
 }
-func (a *app) watch(ctx context.Context, e *engine, main, backup node) {
+func (s settings) probeContext(ctx context.Context, p pick) context.Context {
+	src, _ := s.find(p.Source)
+	return context.WithValue(ctx, probeFamily{}, src.Options.Family)
+}
+func (a *app) watch(ctx context.Context, e *engine, s settings) {
+	interval := e.plan.Minutes
+	if interval == 0 {
+		interval = 3
+	}
 	// Probe copies use their own adapters. Never publish a result after cancellation.
-	measure := func(n node) int64 {
-		r, err := a.monitorProbe(ctx, n)
+	measure := func(p pick) int64 {
+		r, err := a.monitorProbe(s.probeContext(ctx, p), s.lookup(p))
 		if err != nil {
 			return -1
 		}
@@ -270,11 +323,11 @@ func (a *app) watch(ctx context.Context, e *engine, main, backup node) {
 		if ctx.Err() != nil {
 			return
 		}
-		x := measure(main)
+		x := measure(e.primary)
 		if ctx.Err() != nil {
 			return
 		}
-		y := measure(backup)
+		y := measure(e.plan.Backup)
 		if ctx.Err() != nil {
 			return
 		}
@@ -283,7 +336,7 @@ func (a *app) watch(ctx context.Context, e *engine, main, backup node) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(3 * time.Minute):
+		case <-time.After(time.Duration(interval) * time.Minute):
 		}
 	}
 }
@@ -298,7 +351,7 @@ func (a *app) connect(ctx context.Context, s *live, client, host string, port ui
 	proxy := s.proxy
 	route := "默认出口"
 	if e := s.engine; e != nil {
-		dst, kind := e.plan.route(client, e.matcher.group(host), e.status.Load().Selected)
+		dst, kind := a.deviceRoute(e.plan, client, e.matcher.group(host), e.status.Load().Selected)
 		route = kind
 		if dst == (pick{}) {
 			c, err := a.dial.DialContext(ctx, "tcp4", net.JoinHostPort(host, strconv.Itoa(int(port))))

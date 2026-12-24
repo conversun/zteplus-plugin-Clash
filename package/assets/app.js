@@ -79,6 +79,8 @@ const metric = (b) => {
 let state,
   stats,
   busy = false,
+  pausing = false,
+  pendingNetwork,
   polling = false,
   dirty = false,
   page = "home",
@@ -89,22 +91,33 @@ let state,
   draft,
   batch = false,
   stop = false;
-let nodes = [],
+let matched = [],
+  nodes = [],
+  observed = new Map(),
   filtered = [],
   latencies = new Map();
 const active = () => nodes.find((n) => n.current);
 const key = (n) => JSON.stringify([n.src.ID, n.src.Updated, n.Name]);
-const api = (url, data) =>
-  window.ZTEPlusSDK.api(
-    url,
-    data
-      ? {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
-          body: JSON.stringify({ Serial: state.Serial, ...data }),
-        }
-      : { cache: "no-store" },
-  );
+const api = async (url, data) => {
+  const slow = ["preview", "probe", "diagnose"].includes(url);
+  const controller = slow ? new AbortController() : null;
+  if (slow) pendingNetwork = controller;
+  try {
+    return await window.ZTEPlusSDK.api(
+      url,
+      data
+        ? {
+            method: "POST",
+            signal: controller?.signal,
+            headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+            body: JSON.stringify({ Serial: state.Serial, ...data }),
+          }
+        : { cache: "no-store" },
+    );
+  } finally {
+    if (slow && pendingNetwork === controller) pendingNetwork = null;
+  }
+};
 function notice(msg, err = false) {
   clearTimeout(timer);
   set("notice", msg);
@@ -113,14 +126,14 @@ function notice(msg, err = false) {
   if (msg && !err) timer = setTimeout(() => notice(""), 4800);
 }
 async function task(fn) {
-  if (busy || !state) return;
+  if (busy || pausing || !state) return;
   busy = true;
   document.body.classList.add("working");
   try {
     notice("");
     await fn();
   } catch (e) {
-    notice(e.message, true);
+    if (e.name !== "AbortError") notice(e.message, true);
   } finally {
     busy = false;
     document.body.classList.remove("working");
@@ -216,7 +229,23 @@ function renderStats() {
   $("total").innerHTML = metric(m.Up + m.Down);
   set("active", count(m.Active));
   set("opened", "累计接入 " + count(m.Opened));
-  set("failed", "拨号失败 " + count(m.Failed));
+  set("failed", "接入失败 " + count(m.Failed));
+  $("resources").hidden = !m.Capacity;
+  if (m.Capacity) {
+    set("profile", m.Profile ? m.Profile + "档" : "");
+    set("slotUsage", count(m.Slots) + " / " + count(m.Capacity));
+    set("heapUsage", bytes(m.Heap));
+    set("rss", m.RSS ? bytes(m.RSS) : "—");
+    set("peakRSS", m.PeakRSS ? bytes(m.PeakRSS) : "—");
+    set("goLimit", m.GoLimit && m.GoLimit < 2 ** 60 ? bytes(m.GoLimit) : "未设置");
+    set("poolUsage", count(m.Mappings) + " / " + count(m.MappingLimit));
+    set("reaped", count(m.IdleClosed));
+    set("refusals", count(m.Refused));
+    set("poolErrors", count(m.PoolFull));
+    set("dnsRetries", count(m.DNSRetried));
+    set("dnsFailures", count(m.DNSFailed));
+    set("collections", count(m.GC));
+  }
   const sum = m.Hits + m.Bypass,
     pct = sum ? Math.round((1000 * m.Hits) / sum) / 10 : 0;
   $("hits").innerHTML = sum ? pct + " <small>% 代理</small>" : "—";
@@ -270,7 +299,8 @@ function renderState() {
   $("toggle").innerHTML = p.Enabled
     ? icon("pause") + "暂停分流"
     : icon("play") + "启用分流";
-  $("toggle").disabled = !p.Enabled && !n;
+  $("toggle").disabled = pausing || (!p.Enabled && !n);
+  $("toggle").dataset.pause = String(p.Enabled);
   $("welcome").hidden = !!nodes.length;
   const w = [
     state.Warning,
@@ -284,12 +314,14 @@ function renderState() {
   $("warning").hidden = !w;
   renderHealth();
   if (!dirty) {
+    $("ruleMode").value = p.Mode || "";
+    updateModeHelp();
     $("builtin").checked = p.Builtin;
+    $("directGames").checked = !!p.DirectGames;
     $("more").value = p.More;
     $("except").value = p.Except;
     $("saveRules").disabled = true;
-  }
-  set("domains", state.Domains + " 条");
+  } else renderRuleSource();
   const old = $("filter").value;
   $("filter").replaceChildren(
     new Option("全部来源", ""),
@@ -300,8 +332,12 @@ function renderState() {
   renderLibrary();
   document.querySelector("main").hidden = false;
 }
+let refreshSequence = 0;
 async function refresh() {
-  state = await api("status");
+  const sequence = ++refreshSequence;
+  const next = await api("status");
+  if (sequence !== refreshSequence) return;
+  state = next;
   renderState();
 }
 async function poll() {
@@ -310,7 +346,7 @@ async function poll() {
   try {
     const details = page === "flows";
     const m = await api(details ? "metrics?details=1" : "metrics");
-    if (!busy && (!state || state.Serial !== m.Serial)) await refresh();
+    if (!busy && !pausing && (!state || state.Serial !== m.Serial)) await refresh();
     if (page !== "flows") m.Connections = null;
     stats = m;
     renderStats();
@@ -323,24 +359,39 @@ async function poll() {
 }
 async function write(path, data, msg, fromRules = false) {
   await api(path, data);
-  if (fromRules) dirty = false;
+  if (fromRules) { dirty = false; set("ruleImportResult", ""); }
   if (draft) closeImport();
   await refresh();
   notice(msg);
 }
-$("toggle").onclick = () =>
-  task(() =>
-    state.Policy.Enabled
-      ? write("pause", {}, "已暂停分流")
-      : write(
-          "save",
-          { Policy: { ...state.Policy, Enabled: true } },
-          "分流已启用",
-        ),
-  );
+$("toggle").onclick = async () => {
+  if (!state || pausing) return;
+  if (!state.Policy.Enabled) {
+    return task(() => write(
+      "save",
+      { Policy: { ...state.Policy, Enabled: true } },
+      "分流已启用",
+    ));
+  }
+  // Pause stays available during a slow request, including batch testing.
+  pausing = true;
+  $("toggle").disabled = true;
+  stop = true;
+  pendingNetwork?.abort();
+  try {
+    await write("pause", {}, "已暂停新连接分流，已有连接可在连接页断开");
+    if (state.Warning) notice(state.Warning, true);
+  } catch (e) {
+    notice(e.message, true);
+  } finally {
+    pausing = false;
+    $("toggle").disabled = !state.Policy.Enabled && !active();
+  }
+};
 function result(n) {
   const value = latencies.get(key(n));
-  return typeof value === "number" ? value + " ms" : value || "尚未测试";
+  const v = observed.get(key(n));
+  return typeof value === "number" ? value + " ms" + (v ? " · IPv" + v : "") : value || "尚未测试";
 }
 let index = 0;
 const pageSize = 12;
@@ -350,6 +401,7 @@ function renderList() {
   filtered = nodes.filter(
     (n) =>
       (!id || n.src.ID === id) &&
+      (!$("familyFilter").value || $("familyFilter").value === n.Family) &&
       (!$("region").value || $("region").value === n.region) &&
       (!$("starsOnly").checked || n.starred) &&
       [n.Name, n.Kind, n.src.Title].some((v) => v.toLowerCase().includes(q)),
@@ -369,6 +421,7 @@ function renderList() {
   $("prev").disabled = index === 0;
   $("next").disabled = index === pages - 1;
   set("pageNo", "第 " + (index + 1) + " / " + pages + " 页");
+  matched = filtered;
   filtered = filtered.slice(index * pageSize, (index + 1) * pageSize);
   $("batch").disabled = !batch && !filtered.length;
   $("list").innerHTML =
@@ -391,6 +444,7 @@ function renderList() {
           "</button></div>" +
           '</div><div class="row">' +
           tag(n.Kind.toUpperCase(), "teal") +
+          (n.Family ? tag(n.Family) : "") +
           "<small>" +
           esc(n.region) +
           " · " +
@@ -417,7 +471,7 @@ $("next").onclick = () => {
   index++;
   renderList();
 };
-for (const id of ["search", "filter", "sort", "starsOnly", "region"])
+for (const id of ["search", "filter", "sort", "starsOnly", "region", "familyFilter"])
   $(id).oninput = () => {
     index = 0;
     renderList();
@@ -434,9 +488,10 @@ async function test(n) {
       Source: n.src.ID,
       Policy: { Choice: n.Name },
     });
+    observed.set(key(n), r.IPVersion);
     show(r.Millis);
   } catch (e) {
-    show("测试失败");
+    show(e.name === "AbortError" ? "已取消" : "测试失败");
     if (!batch) throw e;
   }
 }
@@ -467,11 +522,13 @@ $("list").onclick = (e) => {
 $("batch").onclick = () => {
   if (batch) {
     stop = true;
-    set("batch", "本次完成后停止");
+    if (pendingNetwork) pendingNetwork.abort();
+    set("batch", "正在停止");
     return;
   }
   task(async () => {
-    const group = filtered.slice(0, 10);
+    const size = Number($("batchRange").value);
+    const group = (size === 10 ? filtered : matched).slice(0, size);
     batch = true;
     stop = false;
     try {
@@ -488,6 +545,38 @@ $("batch").onclick = () => {
   });
 };
 
+function importNotes(s) {
+  const entries = Object.entries(s.Notes || {});
+  if (!entries.length) return "";
+  return '<small class="hint amber">' +
+    entries.map(([reason, count]) => esc(reason) + " " + Number(count) + " 个").join(" · ") +
+    "</small>";
+}
+function downloadForm(root, options = {}, local = false) {
+  root.innerHTML =
+    '<label>地址偏好<select class="family">' +
+    '<option value="">双栈自动，IPv4 先试</option><option value="prefer6">双栈自动，IPv6 先试</option>' +
+    '<option value="4">仅 IPv4</option><option value="6">仅 IPv6</option></select></label>' +
+    '<small>用于节点连接和直连下载。经出口下载时，订阅域名的地址族由出口选择。</small>' +
+    (local ? "" : '<label>订阅请求标识<select class="singBoxUA"><option value="">Clash / Mihomo（默认）</option><option value="1">sing-box</option></select></label>' +
+    '<small>响应格式自动识别。服务商按客户端区分订阅时，可选择 sing-box。</small>' +
+    '<label>更新路径<select class="via"><option value="">路由器直连</option><option value="1">当前默认出口</option></select></label>' +
+    '<label>额外允许跳转的 HTTPS 域名<input class="redirect" maxlength="259" placeholder="可选，例如 cdn.example.org" autocomplete="off"></label>' +
+    '<small>只填写可信域名，可带端口。经默认出口更新时，由出口解析订阅域名，路由器无法核验解析结果。暂停后不会改用直连。</small>');
+  root.querySelector(".family").value = options.Family || "";
+  if (local) return;
+  root.querySelector(".singBoxUA").value = options.SingBoxUA ? "1" : "";
+  root.querySelector(".via").value = options.Via ? "1" : "";
+  root.querySelector(".redirect").value = options.Redirect || "";
+}
+function readOptions(root) {
+  return {
+    Family: root.querySelector(".family").value,
+    SingBoxUA: root.querySelector(".singBoxUA")?.value === "1",
+    Via: root.querySelector(".via")?.value === "1",
+    Redirect: root.querySelector(".redirect")?.value.trim() || "",
+  };
+}
 function renderLibrary() {
   set(
     "capacity",
@@ -505,7 +594,8 @@ function renderLibrary() {
         icon(s.Remote ? "rss" : "file") +
         esc(s.Title) +
         "</h2>" +
-        tag(s.Remote ? "在线订阅" : "本地 YAML", "teal") +
+        tag(s.Remote ? "在线订阅" : "本地导入", "teal") +
+        (s.SingBox ? tag("sing-box JSON", "blue") : "") +
         (s.ID === state.Current ? tag("当前来源", "blue") : "") +
         "</div><small>" +
         s.Nodes.length +
@@ -513,7 +603,7 @@ function renderLibrary() {
         interval +
         "</small></div>" +
         '<div class="meta">' +
-        quota(s) +
+        quota(s) + importNotes(s) +
         '</div><div class="row wrap"><button class="btn" data-action="browse">查看节点</button><button class="btn" data-action="renew">' +
         (s.Remote ? "更新订阅" : "重新导入") +
         '</button><button class="btn" data-action="edit">设置</button><button class="btn ghost" data-action="remove">删除</button></div><div class="editor stack" hidden></div></article>'
@@ -533,6 +623,7 @@ function chooseKind(k) {
   pressed("kind", document.querySelector('[data-kind="' + k + '"]'));
   $("remote").hidden = k !== "url";
   $("local").hidden = k !== "yaml";
+  downloadForm($("newOptions"), state.Sources.find((s) => s.ID === replacement)?.Options, k === "yaml");
 }
 for (const b of all("[data-kind]"))
   b.onclick = () => chooseKind(b.dataset.kind);
@@ -542,6 +633,7 @@ function addSource(src) {
   notice("");
   replacement = src?.ID || "";
   $("title").value = src?.Title || "";
+  $("transport").open = false;
   set("importTitle", src ? "更新来源" : "添加订阅");
   $("importer").hidden = false;
   $("candidate").hidden = true;
@@ -559,7 +651,7 @@ $("file").onchange = async () => {
   const f = $("file").files[0];
   if (!f) return;
   $("yaml").value = "";
-  if (f.size > 384 * 1024) return notice("文件超过 384 KiB", true);
+  if (f.size > 2 * 1024 * 1024) return notice("文件超过 2 MiB", true);
   try {
     const value = await f.text();
     if (f === $("file").files[0]) $("yaml").value = value;
@@ -581,9 +673,10 @@ async function preview(data) {
   set("importTitle", "确认导入 · " + s.Title);
   $("candidate").innerHTML =
     '<div class="row wrap">' +
-    tag(s.Nodes.length + " 个可用节点", "green") +
+    (s.SingBox ? tag("sing-box JSON", "blue") : "") +
+    tag(s.Nodes.length + " 个已识别节点", "green") +
     tag("跳过 " + s.Skipped + " 个") +
-    "</div>" +
+    "</div>" + importNotes(s) +
     (missing
       ? '<div class="hint amber">原节点已不在订阅中，请选择新的出口，或取消并保留原配置。</div>'
       : "") +
@@ -642,6 +735,7 @@ $("preview").onclick = () =>
   task(() =>
     preview({
       Source: replacement,
+      Options: readOptions($("newOptions")),
       Title: $("title").value.trim(),
       [kind === "url" ? "URL" : "YAML"]: $(kind).value.trim(),
     }),
@@ -658,6 +752,7 @@ $("library").onclick = (e) => {
       $("filter").value = Source;
       $("region").value = "";
       $("starsOnly").checked = false;
+      $("familyFilter").value = "";
       index = 0;
       $("search").value = "";
       navigate("nodes");
@@ -676,7 +771,8 @@ $("library").onclick = (e) => {
         (s.Remote
           ? '<label>自动更新<select id="interval"><option value="0">关闭</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option><option value="72">每 72 小时</option></select></label>'
           : "") +
-        '</div><div class="row"><button class="btn primary" data-action="apply">保存设置</button><button class="btn" data-action="cancel">取消</button></div>';
+        '</div><div id="editOptions" class="stack"></div><div class="row"><button class="btn primary" data-action="apply">保存设置</button><button class="btn" data-action="cancel">取消</button></div>';
+      downloadForm($("editOptions"), s.Options, !s.Remote);
       $("rename").value = s.Title;
       if (s.Remote) $("interval").value = s.Interval;
       return;
@@ -687,6 +783,7 @@ $("library").onclick = (e) => {
           {
             Source,
             Title: $("rename").value,
+            Options: readOptions($("editOptions")),
             Interval: s.Remote ? Number($("interval").value) : 0,
           },
           "已保存来源设置",
@@ -709,13 +806,84 @@ $("library").onclick = (e) => {
 function rules() {
   return {
     ...state.Policy,
+    Mode: $("ruleMode").value,
     Builtin: $("builtin").checked,
+    DirectGames: $("ruleMode").value !== "" && $("directGames").checked,
     More: $("more").value,
     Except: $("except").value,
   };
 }
-for (const id of ["more", "except", "builtin", "domain", "testIP"])
+function renderRuleSource() {
+  const info = state.Community;
+  const legacy = $("ruleMode").value === "";
+  $("useCommunity").hidden = !legacy || !info;
+  $("ruleVersion").className = "badge " + (info ? "teal" : "amber");
+  set("ruleVersion", info ? info.Date + " · " + info.Commit.slice(0, 7) : "规则不可用");
+  $("ruleCounts").replaceChildren();
+  if (info) {
+    for (const [label,key] of [["国内","cn"],["代理","proxy"],["私有","private"]]) {
+      const chip = document.createElement("span");
+      chip.className = "badge blue";
+      chip.textContent = label + " " + count(info.Counts[key]);
+      $("ruleCounts").append(chip);
+    }
+  }
+  set("ruleDetail", info
+    ? (legacy ? "当前表单沿用旧版，切换后请先测试匹配并保存。" : "随插件离线更新，无需另行下载。") +
+      " 共 " + Object.keys(info.Counts).length + " 份规则集，压缩后 " + bytes(info.Bytes) + "。"
+    : "社区规则未通过校验，请检查安装包。仍可使用旧版模式。");
+  $("gamesRow").hidden = legacy;
+  set("domains", legacy ? count(state.Domains) + " 条" : "含旧版补充");
+  set("builtinName", legacy ? "旧版指定域名" : "社区代理列表");
+  $("builtinRow").hidden = !legacy && $("ruleMode").value !== "community";
+}
+function updateModeHelp() {
+  const mode = $("ruleMode").value;
+  set("modeHelp", mode === "global"
+    ? "除本地、私有域名和自定义直连外全部代理。自建内网域名请加入直连。"
+    : mode === "outside"
+      ? "按 cn.mrs 国内域名库直连，其他域名会消耗代理流量。未按 IP 归属地判断，建议先测试常用站点。"
+      : mode === "community"
+        ? "精简代理列表兼容旧版常用域名。未收录的海外站点默认直连，可添加额外代理或选择「国内域名直连，其他代理」。"
+        : "兼容原有分流范围。切换到社区规则后，应用组也将使用社区分类。");
+  renderRuleSource();
+}
+$("useCommunity").onclick = () => {
+  $("ruleMode").value = "community";
+  $("builtin").checked = true;
+  $("ruleMode").dispatchEvent(new Event("input"));
+};
+$("ruleFile").onchange = async () => {
+  const f = $("ruleFile").files[0];
+  if (!f) return;
+  try {
+    if (f.size > 512 * 1024) throw Error("规则文件超过 512 KiB");
+    const text = await f.text();
+    if ($("ruleFile").files[0] !== f) return;
+    const dest = $($("ruleTarget").value);
+    const list = new Set(dest.value.split(/[\s,，]+/).filter(Boolean));
+    const count = list.size;
+    let skipped = 0;
+    for (const raw of text.split(/\r?\n/)) {
+      if (!raw.trim() || /^\s*(?:#|payload:)/.test(raw)) continue;
+      const line = raw.trim().replace(/^-\s+/, "").replace(/^['"]|['"]$/g, "");
+      const [type, domain] = line.split(",").map(v => v.trim());
+      if (domain !== undefined && !["DOMAIN","DOMAIN-SUFFIX"].includes(type)) { skipped++; continue; }
+      const name = (domain ?? type).toLowerCase().replace(/^(?:\+|\*)\./, "").replace(/\.$/, "");
+      if (!/^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/.test(name) || /^[\d.]+$/.test(name)) { skipped++; continue; }
+      list.add((type === "DOMAIN" ? "=" : "") + name);
+    }
+    const result = [...list].join("\n");
+    if (new TextEncoder().encode(result).length > 65536) throw Error("合并后超过 64 KiB，原规则已保留");
+    dest.value = result;
+    dest.dispatchEvent(new Event("input"));
+    set("ruleImportResult", "新增 " + (list.size - count) + " 条，跳过 " + skipped + " 条。尚未保存。");
+  } catch(e) { notice(e.message, true); }
+  finally { $("ruleFile").value = ""; }
+};
+for (const id of ["ruleMode", "more", "except", "builtin", "directGames", "domain", "testIP"])
   $(id).oninput = () => {
+    if (id === "ruleMode") updateModeHelp();
     set("match", "");
     if (id !== "domain" && id !== "testIP") {
       dirty = true;
@@ -729,13 +897,13 @@ $("check").onclick = () =>
     const r = await api("check", {
       Policy: rules(),
       Domain: $("domain").value.trim(),
-      Client: $("testIP").value.trim(),
+      Client: $("testIP").value.trim().toLowerCase().replaceAll("-", ":"),
     });
     $("match").innerHTML =
       "当前表单规则　" +
       (r.Proxy ? tag("走代理", "blue") : tag("直连", "teal")) +
       "　" +
-      esc(r.Via) +
+      esc(r.Via) + (r.Rule ? " · " + esc(r.Rule) : "") +
       (r.Target?.Name ? " · " + esc(targetLabel(r.Target)) : "");
   });
 function renderFlows() {
@@ -910,8 +1078,8 @@ function renderHealth() {
       esc(n.Name) +
       '</h3><div class="row wrap">' +
       tag(n.Kind.toUpperCase(), "teal") +
-      tag("IPv4 TCP") +
-      tag(p.Enabled ? "按域名分流" : "待启用", p.Enabled ? "blue" : "muted") +
+      tag(n.Family || "域名") +
+      tag(p.Enabled ? ({global:"全域名代理",outside:"国内直连",community:"社区代理列表"}[p.Mode] || "旧版指定域名") : "待启用", p.Enabled ? "blue" : "muted") +
       "</div>"
     : "<h3>尚未选择节点</h3>";
   $("testCurrent").disabled = !n;
@@ -967,7 +1135,7 @@ function addDevice(ip = "", p = null) {
   const row = document.createElement("div");
   row.className = "device";
   row.innerHTML =
-    '<input aria-label="局域网 IP" placeholder="192.168.50.20" autocomplete="off" maxlength="15"><select aria-label="设备出口"></select><button class="btn ghost">移除</button>';
+    '<input aria-label="设备 IPv4 或 MAC" placeholder="IPv4 或 MAC" autocomplete="off" maxlength="17"><select aria-label="设备出口"></select><button class="btn ghost">移除</button>';
   row.querySelector("input").value = ip;
   options(row.querySelector("select"), p, "直连");
   row.querySelector("button").onclick = () => {
@@ -990,21 +1158,28 @@ function resetPlan() {
       '" aria-label="' +
       esc(g.Title) +
       '"></select><details><summary>' +
-      g.Domains.split(" ").length +
-      " 个域名</summary><small>" +
-      esc(g.Domains.split(" ").join(" · ")) +
+      (state.Policy.Mode ? "社区规则来源" : g.Domains.split(" ").length + " 个域名") +
+      "</summary><small>" +
+      esc(state.Policy.Mode ? g.Domains : g.Domains.split(" ").join(" · ")) +
       "</small></details></article>",
   ).join("");
   for (const g of state.Categories)
     options($("group-" + g.ID), p.Groups[g.ID], "跟随默认");
+  if (state.Policy.Mode && state.Policy.DirectGames) {
+    const hint = document.createElement("small");
+    hint.textContent = "已开启游戏平台域名直连，优先于此处的节点选择。";
+    $("group-games").closest("article").append(hint);
+  }
   $("devices").replaceChildren();
   for (const [ip, v] of Object.entries(p.Devices)) addDevice(ip, v);
   $("autoMode").value = p.Auto;
+  $("minutes").value = p.Minutes || 3;
   options($("backup"), p.Backup, "请选择备用节点", true);
   markDirty(false);
 }
 function markDirty(value = true) {
   planDirty = value;
+  $("minutes").disabled = !$("autoMode").value;
   $("backup").disabled = !$("autoMode").value;
   $("savePlan").disabled = !value;
   set("unsaved", value ? "修改尚未生效" : "设置已保存");
@@ -1029,7 +1204,7 @@ $("savePlan").onclick = () =>
   task(async () => {
     if (basePlan !== JSON.stringify(state.Plan))
       throw Error("策略已在其他页面更新，请点击还原后重新编辑");
-    const p = { Auto: $("autoMode").value, Groups: {}, Devices: {} };
+    const p = { Auto: $("autoMode").value, Minutes: Number($("minutes").value), Groups: {}, Devices: {} };
     if (p.Auto) {
       if (!$("backup").value) throw Error("请选择备用节点");
       p.Backup = JSON.parse($("backup").value);
@@ -1039,8 +1214,8 @@ $("savePlan").onclick = () =>
       if (v) p.Groups[g.ID] = JSON.parse(v);
     }
     for (const row of all(".device")) {
-      const ip = row.querySelector("input").value.trim();
-      if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip) || ip in p.Devices)
+      const ip = row.querySelector("input").value.trim().toLowerCase().replaceAll("-", ":");
+      if (!/^(?:\d{1,3}(?:\.\d{1,3}){3}|(?:[a-f0-9]{2}:){5}[a-f0-9]{2})$/.test(ip) || ip in p.Devices)
         throw Error("请检查设备地址是否有效或重复");
       p.Devices[ip] = JSON.parse(row.querySelector("select").value || "{}");
     }

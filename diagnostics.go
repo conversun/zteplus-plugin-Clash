@@ -11,37 +11,42 @@ type checkResult struct {
 	State         string
 }
 
-func (a *app) diagnose(ctx context.Context) any {
+func (a *app) diagnose(ctx context.Context, enabled bool, warning string, n node) any {
 	var checks []checkResult
 	add := func(title, state, detail string) { checks = append(checks, checkResult{title, detail, state}) }
-	if a.saved.Policy.Enabled {
+	if enabled {
 		add("分流开关", "ok", "分流已启用，实际设备范围由宿主决定")
 	} else {
 		add("分流开关", "info", "当前直连，仍可手动检测节点")
 	}
-	if a.warning != "" {
-		add("配置加载", "warn", a.warning)
+	if warning != "" {
+		add("配置加载", "warn", warning)
 	}
 	dnsCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	ips, err := a.dial.resolver.LookupNetIP(dnsCtx, "ip4", "www.gstatic.com")
+	ips, err := a.dial.resolver.LookupNetIP(dnsCtx, "ip", "www.gstatic.com")
 	cancel()
-	ok := false
+	v4, v6 := false, false
 	for _, ip := range ips {
 		if public(ip) {
-			ok = true
+			if ip.Unmap().Is4() {
+				v4 = true
+			} else {
+				v6 = true
+			}
 		}
 	}
-	if err != nil || !ok {
-		add("上游 DNS", "warn", "未取得可用的公网 IPv4，请检查宿主 DNS 或过滤设置")
-	} else {
-		add("上游 DNS", "ok", "www.gstatic.com 已解析到公网 IPv4")
+	switch {
+	case err != nil || (!v4 && !v6):
+		add("上游 DNS", "warn", "未取得公网地址，请检查宿主 DNS")
+	case v4 && v6:
+		add("上游 DNS", "ok", "测试域名返回公网 IPv4 和 IPv6 地址")
+	case v6:
+		add("上游 DNS", "info", "测试域名仅返回公网 IPv6 地址")
+	default:
+		add("上游 DNS", "info", "测试域名仅返回公网 IPv4 地址")
 	}
 	var ms int64
-	v := a.saved.primary()
-	if h := a.health(); h != nil {
-		v = h.Selected
-	}
-	if n := a.saved.lookup(v); n != nil {
+	if n != nil {
 		r, err := a.monitorProbe(ctx, n)
 		if err != nil {
 			add("默认出口", "warn", err.Error())
@@ -53,7 +58,7 @@ func (a *app) diagnose(ctx context.Context) any {
 		add("默认出口", "info", "尚未选择节点")
 	}
 	if a.failed.Load() > 0 {
-		add("历史拨号", "info", "曾出现拨号失败，请结合总览和当前检测结果判断")
+		add("历史接入", "info", "曾出现接入失败或连接槽满，请结合总览和当前检测结果判断")
 	}
 	return map[string]any{"Checks": checks, "Millis": ms}
 }

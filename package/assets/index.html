@@ -59,8 +59,7 @@
           <div>
             <h2>添加第一个节点来源</h2>
             <small
-              >导入 Clash / Mihomo 订阅或本地
-              YAML，确认节点后再启用分流。</small
+              >导入 Clash YAML、sing-box JSON 或在线订阅，确认节点后再启用分流。</small
             >
           </div>
           <button class="btn primary" data-add>开始导入</button>
@@ -165,6 +164,24 @@
             </div>
           </article>
         </div>
+        <details class="card" id="resources" hidden>
+          <summary>运行资源与异常统计　<span class="badge blue" id="profile"></span></summary>
+          <dl>
+            <div><dt>占用连接槽</dt><dd id="slotUsage"></dd></div>
+            <div><dt>Go 堆内存</dt><dd id="heapUsage"></dd></div>
+            <div><dt>地址映射</dt><dd id="poolUsage"></dd></div>
+            <div><dt>进程常驻内存</dt><dd id="rss"></dd></div>
+            <div><dt>常驻内存峰值</dt><dd id="peakRSS"></dd></div>
+            <div><dt>Go 内存软目标</dt><dd id="goLimit"></dd></div>
+            <div><dt>回收空闲连接</dt><dd id="reaped"></dd></div>
+            <div><dt>连接槽满拒绝</dt><dd id="refusals"></dd></div>
+            <div><dt>地址池满拒绝</dt><dd id="poolErrors"></dd></div>
+            <div><dt>DNS 转 TCP 重试</dt><dd id="dnsRetries"></dd></div>
+            <div><dt>上游 DNS 请求失败</dt><dd id="dnsFailures"></dd></div>
+            <div><dt>垃圾回收次数</dt><dd id="collections"></dd></div>
+          </dl>
+          <small>常驻内存来自 Linux 进程统计，包含已驻留的程序页面。Go 软目标只约束运行时管理的内存。回收和异常次数从本次启动累计。</small>
+        </details>
         <article class="card stack">
           <div class="row between wrap">
             <h2 data-icon="check">网络诊断</h2>
@@ -208,10 +225,13 @@
             ><label class="row"
               ><input type="checkbox" id="starsOnly" />只看收藏</label
             ><small>地区按节点名称推测</small>
+            <select id="familyFilter" aria-label="按节点地址筛选">
+              <option value="">全部地址</option><option>域名</option><option>IPv4</option><option>IPv6</option>
+            </select>
+            <select id="batchRange" aria-label="批量测试范围"><option value="10">本页前 10 个</option><option value="32">筛选前 32 个</option><option value="512">全部筛选结果</option></select>
           </div>
           <small
-            >手动测试会通过节点访问 www.gstatic.com。批量测试依次检测当前页前 10
-            个节点。</small
+            >手动测试会通过节点访问 www.gstatic.com。批量测试串行执行，随时可停止。地址标签表示配置类型，测速成功后显示实际连接的地址族。</small
           >
         </article>
         <div id="pager" hidden class="row between">
@@ -237,7 +257,7 @@
             /></label>
             <div class="tabs" id="kind">
               <button data-kind="url" aria-pressed="true">订阅地址</button
-              ><button data-kind="yaml" aria-pressed="false">本地 YAML</button>
+              ><button data-kind="yaml" aria-pressed="false">文件或链接</button>
             </div>
             <label id="remote"
               >HTTPS 订阅地址<input
@@ -251,20 +271,21 @@
               <input
                 type="file"
                 id="file"
-                aria-label="选择 YAML 文件"
-                accept=".yaml,.yml,.txt"
+                aria-label="选择节点文件"
+                accept=".yaml,.yml,.json,.txt"
               /><textarea
                 id="yaml"
-                aria-label="粘贴 YAML"
-                placeholder="也可以直接粘贴包含 proxies 的 YAML 配置"
+                aria-label="粘贴 YAML、sing-box JSON 或节点链接"
+                placeholder="粘贴 Clash YAML、sing-box JSON、Base64 或节点链接"
                 spellcheck="false"
                 rows="5"
               ></textarea>
             </div>
-            <small
-              >仅导入 proxies，单次上限 384
-              KiB。路由器直连获取订阅，地址和节点凭据保存在本机。请在可信局域网操作。</small
-            >
+            <details id="transport">
+              <summary>连接与更新选项</summary>
+              <div id="newOptions" class="stack"></div>
+            </details>
+            <small>每份文件最大 2 MiB，节点段或解码后链接列表上限 512 KiB。VLESS + XHTTP 可用 Clash YAML 或节点链接导入。sing-box JSON 只提取 outbounds 中的代理节点，保留本机 DNS 和分流策略。凭据保存在本机，请在可信局域网操作。</small>
             <div>
               <button id="preview" class="btn primary">解析节点</button>
             </div>
@@ -299,8 +320,9 @@
             >
             <label>备用节点<select id="backup"></select></label>
           </div>
+          <label>自动检测间隔<select id="minutes"><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="15">15 分钟</option></select></label>
           <small
-            >开启自动选择并启用分流后，立即及每 3 分钟通过主、备节点各访问一次
+            >启用自动选择和分流后，立即及按选定间隔通过主、备节点各访问一次
             www.gstatic.com。故障切换优先主节点，延迟优选在快 50 ms
             及以上时切换。仅影响默认出口的新连接。</small
           >
@@ -312,7 +334,7 @@
             <span class="badge blue" id="customCount"></span>
           </div>
           <small
-            >指定节点会将组内域名加入分流。跟随默认时按「规则」页决定是否代理。同名域名直连优先。仅匹配域名，游戏仅覆盖部分平台服务。</small
+            >影音组排除游戏库中的域名。「跟随默认」仍可能使用代理。要让游戏平台直连，请在「规则」页开启对应选项。</small
           >
           <div id="groups"></div>
         </article>
@@ -323,8 +345,7 @@
           </div>
           <small
             >设备规则优先于应用策略，只对命中分流的 TCP
-            连接生效。请使用固定的局域网
-            IPv4。选择直连时仍经岚路转发，完全绕过插件请在 ZTEPlus
+            连接生效。可填局域网 IPv4 或 MAC。MAC 按路由器 ARP 表匹配，优先于 IP，查不到时按 IP 或默认策略。选择直连时仍经岚路转发，完全绕过插件请在 ZTEPlus
             设置接管范围。</small
           >
           <div id="devices" class="stack"></div>
@@ -345,11 +366,34 @@
               保存规则
             </button>
           </div>
-          <label class="row between inset"
+          <label>分流模式<select id="ruleMode">
+            <option value="community">社区代理列表，其他直连</option>
+            <option value="outside">国内域名直连，其他代理</option>
+            <option value="">旧版指定域名（兼容）</option>
+            <option value="global">全域名代理，保留直连例外</option>
+          </select></label>
+          <small id="modeHelp"></small>
+          <div id="ruleSource" class="inset stack">
+            <div class="row wrap between">
+              <b>MetaCubeX · MRS</b>
+              <span id="ruleVersion" class="badge teal"></span>
+            </div>
+            <div id="ruleCounts" class="row wrap"></div>
+            <small id="ruleDetail"></small>
+            <button id="useCommunity" class="btn" type="button" hidden>试用社区规则</button>
+          </div>
+          <label id="builtinRow" class="row between inset"
             ><span
-              >常用海外域名　<span id="domains" class="badge blue"></span></span
+              ><span id="builtinName">内置代理列表</span>　<span id="domains" class="badge blue"></span></span
             ><input class="toggle" type="checkbox" id="builtin"
           /></label>
+          <div class="stack" id="gamesRow">
+            <label class="row between inset">
+              <span>游戏平台域名直连</span>
+              <input class="toggle" type="checkbox" id="directGames" />
+            </label>
+            <small>仅覆盖游戏库收录的域名，包括部分商城和下载站。优先于应用与设备策略，自定义域名规则仍优先。</small>
+          </div>
           <div class="pair">
             <label
               >额外代理<textarea
@@ -368,15 +412,23 @@
             </label>
           </div>
           <small
-            >每行一个域名，包含其子域名。更具体的规则优先，同名时直连优先。未命中则直连。</small
-          >
+            >每行一个域名，包含其子域名。前缀 = 表示精确匹配。精确规则优先，同级同名时直连优先。社区模式下自定义规则优先于国内库和应用组，保留域名与私有域名始终直连。</small>
+          <details>
+            <summary>导入本地域名规则集</summary>
+            <div class="stack ruleUpload">
+              <label>导入到<select id="ruleTarget"><option value="more">额外代理</option><option value="except">指定直连</option></select></label>
+              <input id="ruleFile" type="file" accept=".list,.txt,.yaml,.yml" aria-label="导入域名列表" />
+              <small>支持纯域名、DOMAIN、DOMAIN-SUFFIX 和常见 payload 列表。仅提取域名，目标由上方选择。检查后点击保存规则。</small>
+              <small id="ruleImportResult" role="status"></small>
+            </div>
+          </details>
         </article>
         <article class="card stack">
           <h2>测试域名匹配</h2>
           <input
             id="testIP"
-            aria-label="模拟设备 IP"
-            placeholder="设备 IPv4（可选，使用已保存的策略）"
+            aria-label="模拟设备地址"
+            placeholder="设备 IPv4 或 MAC（可选）"
           />
           <div class="row">
             <input
@@ -393,7 +445,7 @@
           <p>
             在插件中心将 DNS 和 TCP 接管范围设为相同的设备组，设备使用路由器
             DNS。UDP、直接访问 IP 和独立加密 DNS
-            不在接管范围内。规则更新后，已有 DNS
+            不在接管范围内。节点侧可使用 IPv4 或 IPv6，Hysteria2 / TUIC 需要路由器能向外发送 UDP。规则更新后，已有 DNS
             缓存和长连接可能需要一段时间才能切换。
           </p>
         </article>
@@ -422,7 +474,7 @@
       </section>
     </main>
     <footer class="row between">
-      <small>岚路 v0.3.1</small><small>Mihomo　·　DNS + TCP</small>
+      <small>岚路 v0.3.2</small><small>Mihomo　·　DNS + TCP</small>
     </footer>
   </body>
 </html>

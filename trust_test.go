@@ -82,3 +82,15 @@ func TestTransportErrorRedaction(t *testing.T) {
 		}
 	}
 }
+
+func TestHostBundleLocation(t *testing.T) {
+	root := t.TempDir()
+	if hostBundle(filepath.Join(root, "plugins", "lanroute", "data")) != filepath.Join(root, "config", "ca-certificates.crt") {
+		t.Fatal("wrong host bundle")
+	}
+	for _, dir := range []string{"", "plugins/lanroute/data", filepath.Join(root, "data"), filepath.Join(root, "plugins", "other", "data")} {
+		if hostBundle(dir) != hostCAFile {
+			t.Fatal("inferred a non-host certificate path")
+		}
+	}
+}

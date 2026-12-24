@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +45,7 @@ func readUsage(header string) (u usage) {
 
 type source struct {
 	ID, Title, URL string
+	Options        downloadOptions
 	Catalog        catalog
 	Updated        int64
 	Usage          usage
@@ -58,7 +61,10 @@ type settings struct {
 	Others []source
 }
 type sourceView struct {
+	Options   downloadOptions
+	Notes     map[string]int
 	ID, Title string
+	SingBox   bool `json:",omitempty"`
 	Remote    bool
 	Updated   int64
 	Usage     usage
@@ -69,7 +75,7 @@ type sourceView struct {
 }
 
 func (s source) view(issue string) sourceView {
-	return sourceView{s.ID, s.Title, s.URL != "", s.Updated, s.Usage, s.Interval, labels(s.Catalog), s.Catalog.Skipped, issue}
+	return sourceView{s.Options, s.Catalog.Notes, s.ID, s.Title, s.Catalog.SingBox, s.URL != "", s.Updated, s.Usage, s.Interval, labels(s.Catalog), s.Catalog.Skipped, issue}
 }
 func (s settings) all() []source {
 	if len(s.Catalog.Items) == 0 {
@@ -111,6 +117,9 @@ func (s settings) valid() error {
 	}
 	for _, src := range list {
 		count += len(src.Catalog.Items)
+		if err := src.Options.validate(); err != nil {
+			return err
+		}
 		if src.ID == "" || !validTitle(src.Title) {
 			return errors.New("来源名称应为 1 至 40 个字符，请勿填写链接")
 		}
@@ -162,16 +171,16 @@ func (s settings) activate(id, name string) (settings, error) {
 	return s, nil
 }
 
-func (a *app) preview(ctx context.Context, in request) (any, error) {
+func (a *app) preview(ctx context.Context, in request, saved settings, version int64) (any, error) {
 	var src source
 	if in.Source != "" {
 		var ok bool
-		src, ok = a.saved.find(in.Source)
+		src, ok = saved.find(in.Source)
 		if !ok {
 			return nil, errors.New("来源已被删除")
 		}
 	} else if in.Refresh {
-		src = a.saved.source
+		src = saved.source
 	} else {
 		src.ID = token()
 	}
@@ -181,6 +190,10 @@ func (a *app) preview(ctx context.Context, in request) (any, error) {
 	raw := []byte(in.YAML)
 	if !in.Refresh {
 		src.URL = strings.TrimSpace(in.URL)
+		src.Options = downloadOptions{}
+		if in.Options != nil {
+			src.Options = *in.Options
+		}
 	}
 	if in.Refresh && src.URL == "" {
 		return nil, errors.New("本地文件请重新导入")
@@ -188,7 +201,7 @@ func (a *app) preview(ctx context.Context, in request) (any, error) {
 	src.Usage = usage{}
 	if src.URL != "" {
 		var err error
-		raw, err = fetch(ctx, src.URL, a.dial, &src.Usage)
+		raw, err = a.download(ctx, src, &src.Usage, fetch)
 		if err != nil {
 			return nil, err
 		}
@@ -200,7 +213,7 @@ func (a *app) preview(ctx context.Context, in request) (any, error) {
 		if src.URL != "" {
 			kind = "在线订阅"
 		}
-		src.Title = fmt.Sprintf("%s %d", kind, len(a.saved.all())+1)
+		src.Title = fmt.Sprintf("%s %d", kind, len(saved.all())+1)
 	}
 	cat, err := parseCatalog(raw)
 	if err != nil {
@@ -208,8 +221,17 @@ func (a *app) preview(ctx context.Context, in request) (any, error) {
 	}
 	src.Catalog = cat
 	src.Updated = time.Now().Unix()
-	if err = a.saved.put(src).valid(); err != nil {
+	candidate := saved.put(src)
+	if err = candidate.valid(); err != nil {
 		return nil, err
+	}
+	if data, e := json.Marshal(candidate); e != nil || len(data) > 512<<10 {
+		return nil, errors.New("导入后保存配置将超过 512 KiB，请精简节点或移除不用的来源")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil || version != a.serial.Load() {
+		return nil, errors.New("配置已变更或预览已取消，请重新解析")
 	}
 	a.draft = &src
 	a.ticket = token()
@@ -234,7 +256,19 @@ func (a *app) sourceAction(path string, in request) error {
 	case "/edit":
 		src.Title = strings.TrimSpace(in.Title)
 		src.Interval = in.Interval
+		if in.Options != nil {
+			src.Options = *in.Options
+		}
+		previous, _ := s.find(src.ID)
 		s = s.put(src)
+		if src.Options.Family != previous.Options.Family && (s.ID == src.ID || s.Plan.references(src.ID)) {
+			if err := a.apply(s, true); err != nil {
+				return err
+			}
+			delete(a.issues, src.ID)
+			delete(a.retryAt, src.ID)
+			return nil
+		}
 	case "/remove":
 		if src.ID == s.ID {
 			if s.Policy.Enabled {
@@ -278,12 +312,17 @@ func (a *app) storeOnly(s settings) error {
 		return err
 	}
 	a.saved = s
+	a.warning = ""
 	a.serial.Add(1)
 	a.draft = nil
 	return nil
 }
 func (a *app) commitSource(src source, choice string) error {
 	s := a.saved.put(src)
+	if old, ok := a.saved.find(src.ID); ok && old.Options.Family == src.Options.Family && reflect.DeepEqual(old.Catalog.Items, src.Catalog.Items) &&
+		(s.ID != src.ID || choice == "" || choice == s.Policy.Choice) {
+		return a.storeOnly(s)
+	}
 	if s.ID != src.ID {
 		if s.Plan.references(src.ID) {
 			return a.apply(s, true)
@@ -313,6 +352,7 @@ func (a *app) background(ctx context.Context) {
 			return
 		case now := <-ticker.C:
 			a.meter.sample(now)
+			a.reapIdle(now)
 			tick++
 			if tick%30 == 0 {
 				go a.scheduled(ctx, now, fetch)
@@ -322,18 +362,14 @@ func (a *app) background(ctx context.Context) {
 }
 
 // Only opted-in sources are refreshed, one per minute at most. Do not hold the
-// admin slot during I/O, and discard responses if the user has edited meanwhile.
+// state lock during I/O, and discard responses if the user has edited meanwhile.
 func (a *app) scheduled(ctx context.Context, now time.Time, download func(context.Context, string, serverDialer, *usage) ([]byte, error)) {
-	select {
-	case a.admin <- struct{}{}:
-	default:
-		return
-	}
+	a.mu.Lock()
 	if now.After(a.expires) {
 		a.draft = nil
 	}
 	if a.draft != nil {
-		<-a.admin
+		a.mu.Unlock()
 		return
 	}
 	var next source
@@ -344,25 +380,24 @@ func (a *app) scheduled(ctx context.Context, now time.Time, download func(contex
 			break
 		}
 	}
-	<-a.admin
+	a.mu.Unlock()
 	if next.ID == "" {
 		return
 	}
 	var u usage
-	raw, err := download(ctx, next.URL, a.dial, &u)
+	raw, err := a.download(ctx, next, &u, download)
 	if err == nil {
 		next.Catalog, err = parseCatalog(raw)
 	}
 	if ctx.Err() != nil {
 		return
 	}
-	select {
-	case a.admin <- struct{}{}:
-	default:
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ctx.Err() != nil {
 		return
 	}
-	defer func() { <-a.admin }()
-	if version != a.serial.Load() || a.draft != nil {
+	if a.stopping || version != a.serial.Load() || a.draft != nil {
 		return
 	}
 	if err == nil {

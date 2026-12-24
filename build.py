@@ -30,6 +30,7 @@ def verify(pkg, *extra):
 
 
 def build(tmp, key):
+    run(sys.executable, "-I", ROOT / "sync_rules.py")
     pkg = tmp / "package"
     for name in PAYLOAD:
         src = ROOT / "package" / name
@@ -54,6 +55,13 @@ def build(tmp, key):
                          filters=[dict(id=lzma.FILTER_LZMA2, dict_size=2**21, preset=7)])
     if lzma.decompress(data) != binary:
         raise ValueError("XZ round trip failed")
+    # Pin the decompressed executable inside the signed launcher.
+    launcher = pkg / "bin/run.sh"
+    token = b"@ELF_SHA256@"
+    script = launcher.read_bytes()
+    if script.count(token) != 1:
+        raise ValueError("Missing ELF digest placeholder")
+    launcher.write_bytes(script.replace(token, hashlib.sha256(binary).hexdigest().encode("ascii")))
     (pkg / "bin/lanroute.xz").write_bytes(data)
     print("ELF bytes", len(binary), "compressed", len(data))
     run(exe, "lint", "-dir", pkg)
@@ -70,6 +78,12 @@ def build(tmp, key):
         if old.exists():
             # These pre-public local packages had no signing key.
             verify(target, "--current", old)
+
+    # If the previous official package is available, also verify continuity
+    # of the publisher and a strictly increasing revision before replacing it.
+    previous = OUT / "lanroute-0.3.1" / target.name
+    if key and previous.is_file():
+        verify(target, "--pub", PUBLIC, "--current", previous)
 
     dest = OUT / ("release" if key else "unsigned")
     dest.mkdir(parents=True, exist_ok=True)
@@ -89,11 +103,13 @@ def archive(version):
     paths = [Path(name) for name in (
         "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "build.py", "go.mod",
         "go.sum", "smoke.cjs", "lanroute.pub", ".gitignore", ".gitattributes",
-        ".github/workflows/build.yml", "CHANGELOG.md",
+        ".github/workflows/build.yml", "CHANGELOG.md", "REVIEW.md",
     )]
+    paths.extend([Path("sync_rules.py"), Path("geosite/lock.json"), Path("geosite/README.md")])
+    paths.extend(Path("geosite").glob("*.mrs"))
     paths.extend(Path(".").glob("*.go"))
     paths.extend(Path("package") / name for name in PAYLOAD)
-    paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png"))
+    paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png", "rules.png"))
     with zipfile.ZipFile(OUT / f"lanroute-{version}-source.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(paths):
             z.write(f, "zteplus-plugin-Clash/" + f.as_posix())

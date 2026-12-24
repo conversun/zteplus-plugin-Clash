@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -27,40 +29,51 @@ const webAddr = "127.0.0.1:9187"
 const dnsAddr = "127.0.0.1:1157"
 
 type policy struct {
-	Enabled, Builtin     bool
-	More, Except, Choice string
+	Mode                          string
+	Enabled, Builtin, DirectGames bool
+	More, Except, Choice          string
 }
 type live struct {
+	users  int // protected by app.life
 	engine *engine
 	proxy  C.ProxyAdapter
 	routes ruleset
 }
 type app struct {
-	monitorProbe                         func(context.Context, node) (map[string]int64, error)
-	current                              atomic.Pointer[live]
-	pool                                 pool
-	hits, bypass, failed, opened, active atomic.Int64
-	slots, lookups, admin                chan struct{}
-	upstream, file                       string
-	dial                                 serverDialer
-	saved                                settings
-	draft                                *source
-	meter                                meter
-	started                              time.Time
-	serial                               atomic.Int64
-	issues                               map[string]string
-	retryAt                              map[string]time.Time
-	ticket                               string
-	expires                              time.Time
-	warning                              string
+	monitorProbe                               func(context.Context, node) (map[string]int64, error)
+	current                                    atomic.Pointer[live]
+	pool                                       pool
+	hits, bypass, failed, opened, active       atomic.Int64
+	neighbors                                  arpCache
+	profile                                    string
+	mu                                         sync.Mutex
+	life                                       sync.Mutex
+	draining                                   []*live
+	refused, idleClosed, dnsRetried, dnsFailed atomic.Int64
+	slots, lookups, slow                       chan struct{}
+	upstream, file                             string
+	dial                                       serverDialer
+	saved                                      settings
+	draft                                      *source
+	meter                                      meter
+	started                                    time.Time
+	serial                                     atomic.Int64
+	issues                                     map[string]string
+	retryAt                                    map[string]time.Time
+	ticket                                     string
+	expires                                    time.Time
+	warning                                    string
+	stopping                                   bool
 }
 
 func newApp(upstream, file string) *app {
-	a := &app{upstream: upstream, file: file, slots: make(chan struct{}, 96), lookups: make(chan struct{}, 64), admin: make(chan struct{}, 1)}
-	a.dial = serverDialer{&net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+	a := &app{upstream: upstream, file: file, slots: make(chan struct{}, fallbackSlots), lookups: make(chan struct{}, 64), slow: make(chan struct{}, 1)}
+	a.dial = serverDialer{resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstream)
 	}}}
+	a.profile = "标准"
 	a.saved.Policy.Builtin = true
+	a.saved.Policy.Mode = "community"
 	a.monitorProbe = a.probe
 	a.started = time.Now()
 	// Do not accept a stale tab's serial after a service restart.
@@ -74,6 +87,9 @@ func (a *app) apply(s settings, save bool) error {
 	if len(s.Catalog.Items) > 0 && s.ID == "" {
 		s.ID = "original"
 		s.Title = "原有配置"
+	}
+	if err := normalizeDevices(&s.Plan); err != nil {
+		return err
 	}
 	if err := s.valid(); err != nil {
 		return err
@@ -97,10 +113,9 @@ func (a *app) apply(s settings, save bool) error {
 		}
 		monitor, next.engine.stop = context.WithCancel(context.Background())
 	}
-	old := a.current.Swap(next)
-	old.close()
+	a.publish(next)
 	if monitor != nil {
-		go a.watch(monitor, next.engine, s.lookup(s.primary()), s.lookup(s.Plan.Backup))
+		go a.watch(monitor, next.engine, s)
 	}
 	a.saved = s
 	a.serial.Add(1)
@@ -141,19 +156,30 @@ func (a *app) load() {
 	}
 }
 
-type label struct{ Name, Kind string }
+type label struct{ Name, Kind, Family string }
 
 func labels(cat catalog) []label {
 	r := []label{}
 	for _, n := range cat.Items {
 		name, _ := n["name"].(string)
 		kind, _ := n["type"].(string)
-		r = append(r, label{name, kind})
+		if n["network"] == "xhttp" {
+			kind += " + xhttp"
+		}
+		family := "域名"
+		if ip, e := netip.ParseAddr(fmt.Sprint(n["server"])); e == nil {
+			family = "IPv4"
+			if ip.Is6() {
+				family = "IPv6"
+			}
+		}
+		r = append(r, label{name, kind, family})
 	}
 	return r
 }
 
 type request struct {
+	Options                                  *downloadOptions
 	Plan                                     *plan
 	Client                                   string
 	Connection                               int64
@@ -166,17 +192,52 @@ type request struct {
 
 func (a *app) action(r *http.Request) (any, error) {
 	if r.URL.Path == "/status" && r.Method == "GET" {
-		return map[string]any{"Categories": categories, "Plan": a.saved.Plan, "Favorites": a.saved.Favorites, "Sources": a.saved.views(a.issues), "Current": a.saved.ID, "Serial": a.serial.Load(), "Nodes": labels(a.saved.Catalog), "Policy": a.saved.Policy, "HasURL": a.saved.URL != "", "Warning": a.warning,
-			"Hits": a.hits.Load(), "Bypass": a.bypass.Load(), "Failed": a.failed.Load(), "Opened": a.opened.Load(), "Active": a.active.Load(), "Domains": len(strings.Fields(preset))}, nil
+		catalog, err := embeddedCatalog()
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		groups := categories
+		var info *ruleInfo
+		if err == nil {
+			info = &catalog.info
+			if a.saved.Policy.Mode != "" {
+				groups = catalog.details
+			}
+		}
+		return map[string]any{"Community": info, "Categories": groups, "Plan": a.saved.Plan, "Favorites": a.saved.Favorites, "Sources": a.saved.views(a.issues), "Current": a.saved.ID, "Serial": a.serial.Load(), "Nodes": labels(a.saved.Catalog), "Policy": a.saved.Policy, "HasURL": a.saved.URL != "", "Warning": a.warning,
+			"Hits": a.hits.Load(), "Bypass": a.bypass.Load(), "Failed": a.failed.Load(), "Opened": a.opened.Load(), "Active": a.active.Load(), "Domains": len(legacyProxy)}, nil
 	}
 	if r.Method != "POST" || r.Header.Get("X-LanRoute") != "1" || r.Header.Get("Origin") != "http://"+webAddr {
 		return nil, errors.New("请从面板打开插件")
 	}
+	// Bound large preview requests before decoding their contents. Slow calls
+	// only access configuration via snapshots and cannot block pause or status.
+	slow := false
+	switch r.URL.Path {
+	case "/preview", "/probe", "/diagnose":
+		slow = true
+		select {
+		case a.slow <- struct{}{}:
+			defer func() { <-a.slow }()
+		default:
+			return nil, errTesting
+		}
+	}
 	var in request
-	if json.NewDecoder(io.LimitReader(r.Body, 850<<10)).Decode(&in) != nil {
+	limit := int64(256 << 10)
+	if r.URL.Path == "/preview" {
+		limit = 3 << 20
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, limit)).Decode(&in) != nil {
 		return nil, errors.New("请求过大或格式无效")
 	}
-
+	if slow {
+		return a.networkAction(r.Context(), r.URL.Path, in)
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.stopping {
+		return nil, net.ErrClosed
+	}
 	if in.Serial != 0 && in.Serial != a.serial.Load() && r.URL.Path != "/pause" {
 		return nil, errors.New("配置有更新，请刷新后再操作")
 	}
@@ -209,29 +270,18 @@ func (a *app) action(r *http.Request) (any, error) {
 		if !a.meter.disconnect(in.Connection) {
 			return nil, errors.New("该连接已结束")
 		}
-	case "/diagnose":
-		return a.diagnose(r.Context()), nil
-	case "/preview":
-		return a.preview(r.Context(), in)
 	case "/select", "/edit", "/remove":
 		if err := a.sourceAction(r.URL.Path, in); err != nil {
 			return nil, err
 		}
-	case "/save", "/probe", "/import":
+	case "/save", "/import":
 		s := a.saved
-		src, ok := s.find(in.Source)
+		var src source
 		if in.Ticket != "" {
 			if a.draft == nil || a.ticket != in.Ticket || time.Now().After(a.expires) {
 				return nil, errors.New("预览过期，请重新解析")
 			}
 			src = *a.draft
-			ok = true
-		}
-		if r.URL.Path == "/probe" {
-			if !ok || src.get(in.Policy.Choice) == nil {
-				return nil, errors.New("请先选择要测试的节点")
-			}
-			return a.probe(r.Context(), src.get(in.Policy.Choice))
 		}
 		if r.URL.Path == "/import" {
 			if in.Ticket == "" {
@@ -257,10 +307,16 @@ func (a *app) action(r *http.Request) (any, error) {
 			}
 		}
 	case "/pause":
-		s := a.saved
-		s.Policy.Enabled = false
-		if err := a.apply(s, true); err != nil {
-			return nil, err
+		// Pausing must not depend on reconstructing any adapter, or on
+		// persistent storage having enough free space for the next config.
+		if a.saved.Policy.Enabled {
+			a.publish(&live{})
+			a.saved.Policy.Enabled = false
+			a.draft = nil
+			a.serial.Add(1)
+			if err := persist(a.file, a.saved); err != nil {
+				a.warning = "本次已暂停，但未能写入配置。重启后可能恢复分流，请检查剩余空间。"
+			}
 		}
 	case "/check":
 		m, e := compile(in.Policy, a.saved.Plan)
@@ -268,29 +324,66 @@ func (a *app) action(r *http.Request) (any, error) {
 			return nil, e
 		}
 		host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(in.Domain), "."))
-		if !hostname(host) || !strings.Contains(host, ".") || net.ParseIP(host) != nil {
+		if !ruleDomain(host) {
 			return nil, errors.New("请输入域名，例如 www.example.com")
 		}
+		in.Client = deviceKey(in.Client)
 		if in.Client != "" {
 			addr, e := netip.ParseAddr(in.Client)
-			if e != nil || !addr.Is4() || !addr.IsPrivate() {
-				return nil, errors.New("请输入设备的局域网 IPv4 地址")
+			if (e != nil || !addr.Is4() || !addr.IsPrivate()) && !macKey(in.Client) {
+				return nil, errors.New("请填写设备 IPv4 或 MAC 地址")
 			}
 		}
-		if !m.rules.match(host) {
-			return map[string]any{"Proxy": false, "Via": "域名直连"}, nil
+		routeVia, rule := m.rules.classify(host)
+		if !routeVia {
+			return map[string]any{"Proxy": false, "Via": "域名直连", "Rule": rule}, nil
 		}
 		primary := a.saved.primary()
 		if h := a.health(); h != nil {
 			primary = h.Selected
 		}
-		v, via := a.saved.Plan.route(in.Client, m.group(host), primary)
-		return map[string]any{"Proxy": v != (pick{}) || via != "设备规则", "Via": via, "Target": v}, nil
+		v, via := a.deviceRoute(a.saved.Plan, in.Client, m.group(host), primary)
+		return map[string]any{"Proxy": v != (pick{}) || via != "设备规则", "Via": via, "Target": v, "Rule": rule}, nil
 	default:
 		return nil, errors.New("请求无效")
 	}
 	return map[string]bool{"OK": true}, nil
 }
+
+var errTesting = errors.New("正在测速、诊断或解析订阅，请稍后重试")
+
+func (a *app) networkAction(ctx context.Context, path string, in request) (any, error) {
+	a.mu.Lock()
+	version := a.serial.Load()
+	saved, warning := a.saved, a.warning
+	selected := saved.primary()
+	if h := a.health(); h != nil {
+		selected = h.Selected
+	}
+	src, ok := saved.find(in.Source)
+	if in.Ticket != "" {
+		ok = a.draft != nil && a.ticket == in.Ticket && time.Now().Before(a.expires)
+		if ok {
+			src = *a.draft
+		}
+	}
+	a.mu.Unlock()
+	if in.Serial != 0 && in.Serial != version {
+		return nil, errors.New("配置有更新，请刷新后再操作")
+	}
+	switch path {
+	case "/diagnose":
+		return a.diagnose(saved.probeContext(ctx, selected), saved.Policy.Enabled, warning, saved.lookup(selected)), nil
+	case "/preview":
+		return a.preview(ctx, in, saved, version)
+	default:
+		if !ok || src.get(in.Policy.Choice) == nil {
+			return nil, errors.New("请先选择要测试的节点")
+		}
+		return a.monitorProbe(context.WithValue(ctx, probeFamily{}, src.Options.Family), src.get(in.Policy.Choice))
+	}
+}
+
 func (a *app) web(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -314,17 +407,13 @@ func (a *app) web(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(a.metrics(r.URL.Query().Get("details") == "1"))
 		return
 	}
-	select {
-	case a.admin <- struct{}{}:
-		defer func() { <-a.admin }()
-	default:
-		w.WriteHeader(429)
-		_ = json.NewEncoder(w).Encode(map[string]string{"error": "操作进行中，请稍候"})
-		return
-	}
 	out, err := a.action(r)
 	if err != nil {
-		w.WriteHeader(400)
+		if errors.Is(err, errTesting) {
+			w.WriteHeader(http.StatusTooManyRequests)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
 		out = map[string]string{"error": err.Error()}
 	}
 	_ = json.NewEncoder(w).Encode(out)
@@ -332,7 +421,7 @@ func (a *app) web(w http.ResponseWriter, r *http.Request) {
 func main() {
 	M.SetLevel(M.SILENT)
 	// Initialise the shared Mihomo trust pool before any TLS clients or nodes.
-	if loadHostRoots(hostCAFile) {
+	if loadRouterRoots(os.Getenv("RPKG_DATA_DIR")) {
 		log.Print("已加载 ZTEPlus 根证书")
 	} else {
 		log.Print("未加载 ZTEPlus 根证书，仅使用现有信任库")
@@ -356,6 +445,7 @@ func main() {
 		log.Fatal("缺少数据目录")
 	}
 	a := newApp(upstream, filepath.Join(dir, "routes.json"))
+	a.configureResources()
 	a.load()
 	listener, e := net.Listen("tcp4", net.JoinHostPort(lan, "17943"))
 	if e != nil {
@@ -374,13 +464,16 @@ func main() {
 	go func() { done <- web.ListenAndServe() }()
 	select {
 	case <-ctx.Done():
-	case e := <-done:
-		log.Fatal(e)
+	case e = <-done:
+		cancel()
 	}
 	listener.Close()
 	web.Close()
 	for _, s := range servers {
 		_ = s.Shutdown()
 	}
-	a.current.Load().close()
+	a.shutdown()
+	if e != nil {
+		log.Fatal(e)
+	}
 }
