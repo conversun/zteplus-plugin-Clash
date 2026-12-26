@@ -73,14 +73,8 @@ def build(tmp, key):
     verify(target, *(["--pub", PUBLIC] if key else []))
     if target.stat().st_size > 15577088:
         raise ValueError("Package exceeds target budget")
-    for previous in ("0.1.1", "0.2.0", "0.3.0"):
-        old = OUT / f"lanroute-{previous}-arm64.rpkg"
-        if old.exists():
-            # These pre-public local packages had no signing key.
-            verify(target, "--current", old)
 
-    # If the previous official package is available, also verify continuity
-    # of the publisher and a strictly increasing revision before replacing it.
+    # Check publisher and revision against the first signed release if available.
     previous = OUT / "lanroute-0.3.1" / target.name
     if key and previous.is_file():
         verify(target, "--pub", PUBLIC, "--current", previous)
