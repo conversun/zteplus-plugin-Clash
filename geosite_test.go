@@ -110,7 +110,7 @@ func TestCommunityGroupOverlap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, want := range map[string]string{"store.steampowered.com": "games", "gemini.google.com": "ai", "www.youtube.com": "media", "api.telegram.org": "social", "github.com": "dev", "x.com": "social", "mail.google.com": "google"} {
+	for name, want := range map[string]string{"store.steampowered.com": "games", "gemini.google.com": "ai", "www.youtube.com": "media", "api.telegram.org": "telegram", "github.com": "dev", "x.com": "social", "mail.google.com": "google"} {
 		via, rule := m.rules.classify(name)
 		if !via || m.group(name) != want || rule == "proxy.mrs" {
 			t.Errorf("%s = %v %q, group %q", name, via, rule, m.group(name))

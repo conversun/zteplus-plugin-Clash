@@ -344,7 +344,20 @@ func sbTLS(n node, raw any) bool {
 		return false
 	}
 	if t["enabled"] != true {
-		return !intrinsic && n["flow"] == nil && t["enabled"] == false && len(t) == 1
+		if intrinsic || n["flow"] != nil || t["enabled"] != false || !sbKeys(t, "enabled server_name alpn insecure disable_sni") {
+			return false
+		}
+		// Some converters emit zero values even for disabled TLS.
+		for _, key := range []string{"insecure", "disable_sni"} {
+			if t[key] != nil && t[key] != false {
+				return false
+			}
+		}
+		if t["server_name"] != nil && t["server_name"] != "" {
+			return false
+		}
+		alpn, ok := t["alpn"].([]any)
+		return t["alpn"] == nil || (ok && len(alpn) == 0)
 	}
 	if t["disable_sni"] != nil && t["disable_sni"] != false {
 		return false

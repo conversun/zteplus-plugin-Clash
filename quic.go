@@ -121,6 +121,7 @@ type quicNode struct {
 	retiring   map[*quicPeer]bool
 	resolve    func(context.Context, string, string) ([]netip.Addr, error)
 	preferred  netip.Addr
+	multiple   bool // last successful lookup offered a distinct fallback
 	closed     bool
 }
 
@@ -222,11 +223,14 @@ func buildQUIC(n node, sd serverDialer, transport func(serverDialer) C.Dialer) (
 // Hold a reference from the start of a dial until the resulting stream
 // closes. Retired peers are never reused or closed under a live stream.
 const maxQUICPeers = 4 // two cached peers plus space for draining streams
+const quicFailureLimit = 3
 
 type quicPeer struct {
 	C.ProxyAdapter
-	ip    netip.Addr
-	users int
+	ip       netip.Addr
+	users    int
+	proven   bool
+	failures int
 }
 
 type quicStream struct {
@@ -271,7 +275,15 @@ func (q *quicNode) releasePeer(p *quicPeer, failed bool) {
 	q.mu.Lock()
 	p.users--
 	var dispose *quicPeer
-	if failed || q.retiring[p] {
+	if failed && p.failures < quicFailureLimit {
+		p.failures++
+	}
+	// A stream failure need not mean the transport is dead. Keep the
+	// last usable peer while all other slots are draining.
+	replace := p.proven && p.failures >= quicFailureLimit && len(q.retiring) < maxQUICPeers-1
+	idle := p.users == 0 && (!p.proven || p.failures >= quicFailureLimit ||
+		(p.failures > 0 && p.ip != q.preferred))
+	if q.retiring[p] || replace || idle {
 		dispose = q.retireLocked(p)
 	}
 	q.mu.Unlock()
@@ -327,7 +339,7 @@ func (q *quicNode) client(ip netip.Addr) (out *quicPeer, err error) {
 	return peer, nil
 }
 
-func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata) (C.Conn, error) {
+func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata, multiple bool) (C.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -336,14 +348,16 @@ func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata) (
 		return nil, err
 	}
 	keep := false
+	failed := false
 	defer func() {
 		if !keep {
-			q.releasePeer(p, true)
+			q.releasePeer(p, failed)
 		}
 	}()
 	target := *m
 	c, err := p.DialContext(ctx, &target)
 	if err != nil {
+		failed = ctx.Err() == nil && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 		if c != nil {
 			_ = c.Close()
 		}
@@ -352,7 +366,8 @@ func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata) (
 	q.mu.Lock()
 	closed := q.closed
 	if !closed && ctx.Err() == nil && q.clients[ip] == p {
-		q.preferred = ip
+		p.proven, p.failures = true, 0
+		q.preferred, q.multiple = ip, multiple
 	}
 	q.mu.Unlock()
 	if closed || ctx.Err() != nil {
@@ -366,9 +381,18 @@ func (q *quicNode) dialPeer(ctx context.Context, ip netip.Addr, m *C.Metadata) (
 	return &quicStream{Conn: c, owner: q, peer: p}, nil
 }
 
+func hasAlternate(ips []netip.Addr, first netip.Addr) bool {
+	for _, ip := range ips {
+		if ip != first {
+			return true
+		}
+	}
+	return false
+}
+
 func (q *quicNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, error) {
 	q.mu.Lock()
-	first, closed := q.preferred, q.closed
+	first, multiple, closed := q.preferred, q.multiple, q.closed
 	q.mu.Unlock()
 	if closed {
 		return nil, net.ErrClosed
@@ -388,23 +412,31 @@ func (q *quicNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, erro
 			return nil, errNoPublicIP
 		}
 		first = ips[0]
+		multiple = hasAlternate(ips, first)
 	}
 	// Reserve time for one distinct address within the caller's overall budget.
-	if _, err := netip.ParseAddr(q.host); err == nil || (!cached && len(ips) == 1) {
-		return q.dialPeer(ctx, first, m)
+	if _, err := netip.ParseAddr(q.host); err == nil || (!cached && !multiple) {
+		return q.dialPeer(ctx, first, m, false)
 	}
-	budget := 4 * time.Second
-	if until, ok := ctx.Deadline(); ok {
-		budget = min(budget, time.Until(until)/2)
+	attempt := ctx
+	if multiple {
+		budget := 4 * time.Second
+		if until, ok := ctx.Deadline(); ok {
+			budget = min(budget, time.Until(until)/2)
+		}
+		var cancel context.CancelFunc
+		attempt, cancel = context.WithTimeout(ctx, budget)
+		defer cancel()
 	}
-	attempt, cancel := context.WithTimeout(ctx, budget)
-	c, last := q.dialPeer(attempt, first, m)
-	cancel()
+	c, last := q.dialPeer(attempt, first, m, multiple)
 	if last == nil {
 		return c, nil
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if errors.Is(last, context.Canceled) {
+		return nil, last
 	}
 	if cached {
 		var err error
@@ -412,10 +444,15 @@ func (q *quicNode) DialContext(ctx context.Context, m *C.Metadata) (C.Conn, erro
 		if err != nil {
 			return nil, err
 		}
+		q.mu.Lock()
+		if q.preferred == first {
+			q.multiple = hasAlternate(ips, first)
+		}
+		q.mu.Unlock()
 	}
 	for _, ip := range ips {
 		if ip != first {
-			return q.dialPeer(ctx, ip, m)
+			return q.dialPeer(ctx, ip, m, hasAlternate(ips, ip))
 		}
 	}
 	return nil, last

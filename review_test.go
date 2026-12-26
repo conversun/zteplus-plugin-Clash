@@ -123,6 +123,145 @@ func simulatedQUIC(t *testing.T) *quicNode {
 	return q
 }
 
+func TestQUICSingleAddressCancellation(t *testing.T) {
+	q := simulatedQUIC(t)
+	ip := netip.MustParseAddr("1.1.1.1")
+	q.resolve = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{ip}, nil }
+	ctx, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	deadline, _ := ctx.Deadline()
+	var cancel context.CancelFunc
+	var created int
+	q.makeClient = func(string) (C.ProxyAdapter, error) {
+		created++
+		p := reviewPeer()
+		success := p.dial
+		p.dial = func(attempt context.Context, m *C.Metadata) (C.Conn, error) {
+			if got, _ := attempt.Deadline(); !got.Equal(deadline) {
+				t.Fatal("single address budget shortened")
+			}
+			switch m.Host {
+			case "cancel":
+				cancel()
+				return nil, net.ErrClosed
+			case "late":
+				cancel()
+			case "fail":
+				return nil, errors.New("temporary dial failure")
+			}
+			return success(attempt, m)
+		}
+		return p, nil
+	}
+	for i := 0; i < 2*maxQUICPeers; i++ {
+		c, err := q.DialContext(ctx, &C.Metadata{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		for _, op := range []string{"fail", "cancel", "late"} {
+			var child context.Context
+			child, cancel = context.WithCancel(ctx)
+			_, err := q.DialContext(child, &C.Metadata{Host: op})
+			cancel()
+			if err == nil {
+				t.Fatal("unexpected success", op)
+			}
+		}
+		if created != 1 || len(q.retiring) != 0 || q.clients[ip].failures != 1 || q.clients[ip].users != i+1 {
+			t.Fatal("canceled attempt damaged the cached peer", i)
+		}
+	}
+}
+
+func TestQUICFailureLimitWithLongStreams(t *testing.T) {
+	q := simulatedQUIC(t)
+	ip := netip.MustParseAddr("1.1.1.1")
+	q.resolve = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{ip}, nil }
+	var peers []*reviewAdapter
+	q.makeClient = func(string) (C.ProxyAdapter, error) {
+		p := reviewPeer()
+		peers = append(peers, p)
+		return p, nil
+	}
+	dial := func() (C.Conn, error) { return q.DialContext(context.Background(), &C.Metadata{}) }
+	var held []C.Conn
+	for i := 0; i < maxQUICPeers; i++ {
+		c, err := dial()
+		if err != nil || len(peers) != i+1 {
+			t.Fatal("replacement failed", err)
+		}
+		held = append(held, c)
+		p := peers[i]
+		healthy := p.dial
+		p.dial = func(context.Context, *C.Metadata) (C.Conn, error) { return nil, net.ErrClosed }
+		for j := 0; j < quicFailureLimit; j++ {
+			if _, err := dial(); !errors.Is(err, net.ErrClosed) {
+				t.Fatal("wrong failure", err)
+			}
+			if j+1 < quicFailureLimit && q.clients[ip] == nil {
+				t.Fatal("retired too early")
+			}
+		}
+		p.dial = healthy
+		if p.closed.Load() != 0 {
+			t.Fatal("active stream interrupted")
+		}
+	}
+	c, err := dial()
+	if err != nil || len(peers) != maxQUICPeers || len(q.retiring) != maxQUICPeers-1 {
+		t.Fatal("lost last reusable slot", err)
+	}
+	c.Close()
+	for _, c := range held {
+		c.Close()
+	}
+	if len(q.retiring) != 0 || len(q.clients) != 1 || q.clients[ip].failures != 0 {
+		t.Fatal("failed to drain or recover")
+	}
+}
+
+func TestQUICConcurrentCancel(t *testing.T) {
+	q := simulatedQUIC(t)
+	ip := netip.MustParseAddr("1.1.1.1")
+	q.resolve = func(context.Context, string, string) ([]netip.Addr, error) { return []netip.Addr{ip}, nil }
+	p := reviewPeer()
+	q.makeClient = func(string) (C.ProxyAdapter, error) { return p, nil }
+	c, err := q.DialContext(context.Background(), &C.Metadata{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	ready := make(chan struct{}, 32)
+	p.dial = func(ctx context.Context, _ *C.Metadata) (C.Conn, error) {
+		ready <- struct{}{}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	for range cap(ready) {
+		wg.Go(func() {
+			if _, err := q.DialContext(ctx, &C.Metadata{}); !errors.Is(err, context.Canceled) {
+				t.Error(err)
+			}
+		})
+	}
+	for range cap(ready) {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatal("waiting for concurrent dials")
+		}
+	}
+	cancel()
+	wg.Wait()
+	if q.preferred != ip || len(q.retiring) != 0 || q.clients[ip].users != 1 || q.clients[ip].failures != 0 {
+		t.Fatal("concurrent cancellation evicted peer")
+	}
+}
+
 func TestCachedQUICFailsOverWithActiveStream(t *testing.T) {
 	q := simulatedQUIC(t)
 	a, b := netip.MustParseAddr("1.1.1.1"), netip.MustParseAddr("8.8.8.8")
@@ -157,7 +296,7 @@ func TestCachedQUICFailsOverWithActiveStream(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer now.Close()
-	if searches != 2 || q.preferred != b || old.closed.Load() != 0 || q.clients[a] != nil || m.Host != "target.example.org" {
+	if searches != 2 || q.preferred != b || old.closed.Load() != 0 || q.clients[a] == nil || m.Host != "target.example.org" {
 		t.Fatal("failed to preserve the old stream while switching")
 	}
 	prior.Close()
@@ -203,7 +342,7 @@ func TestQUICConcurrentRotationAndLimit(t *testing.T) {
 	var streams []C.Conn
 	ip := netip.MustParseAddr("1.1.1.1")
 	for i := 0; i < maxQUICPeers; i++ {
-		c, err := q.dialPeer(context.Background(), ip, &C.Metadata{})
+		c, err := q.dialPeer(context.Background(), ip, &C.Metadata{}, false)
 		if err != nil {
 			t.Fatal(err)
 		}

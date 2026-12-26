@@ -55,6 +55,7 @@ func (a *app) publish(next *live) {
 func (a *app) shutdown() {
 	a.mu.Lock()
 	a.stopping = true
+	a.updateManual(manualConfig{}, nil)
 	a.life.Lock()
 	current := a.current.Swap(nil)
 	old := a.draining

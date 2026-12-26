@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http/httptest"
 	"net/netip"
+	"strings"
 	"testing"
 	"time"
 
@@ -94,6 +95,33 @@ func TestQUICLoopback(t *testing.T) {
 			}
 			defer listener.Close()
 			n := node{"type": kind, "name": "local", "server": "example.com", "port": listener.AddrList()[0].(*net.UDPAddr).Port, "uuid": user, "password": "demo"}
+			for _, valid := range []bool{false, true} {
+				fp := strings.Repeat("ab", 32)
+				if valid {
+					fp = ca.CalculateFingerprint(pair.Certificate[0])
+				}
+				n["fingerprint"] = fp
+				peer, err := buildQUIC(n, serverDialer{}, func(d serverDialer) C.Dialer { return localTransport{d} })
+				if err != nil {
+					t.Fatal(err)
+				}
+				createLocal := peer.makeClient
+				peer.makeClient = func(string) (C.ProxyAdapter, error) { return createLocal("127.0.0.1") }
+				peer.resolve = func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				conn, err := peer.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Type: C.REDIR, Host: "echo.example.org", DstPort: 443})
+				cancel()
+				if conn != nil {
+					conn.Close()
+				}
+				peer.Close()
+				if valid && err != nil || !valid && (err == nil || !strings.Contains(transportError(err, "").Error(), "指纹不匹配")) {
+					t.Fatalf("QUIC pin valid=%t err=%v", valid, err)
+				}
+			}
+			delete(n, "fingerprint")
 			var sockets *packetSet
 			q, e := buildQUIC(n, serverDialer{}, func(d serverDialer) C.Dialer {
 				sockets = d.packets

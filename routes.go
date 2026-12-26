@@ -25,7 +25,7 @@ const otherDomains = "tumblr.com pinterest.com pinimg.com pixiv.net pximg.net me
 var preset = func() string {
 	names := strings.Fields(otherDomains)
 	for _, g := range categories {
-		if g.ID != "games" {
+		if g.ID != "games" && g.ID != "telegram" {
 			names = append(names, strings.Fields(g.Domains)...)
 		}
 	}
@@ -101,11 +101,11 @@ func (o domainOverrides) find(name string) (bool, bool) {
 }
 
 type ruleset struct {
-	overrides            domainOverrides
-	geo                  *geoIndex
-	mode                 string
-	builtin, directGames bool
-	groups               map[string]pick
+	overrides                            domainOverrides
+	geo                                  *geoIndex
+	mode                                 string
+	builtin, directGames, directTelegram bool
+	groups                               map[string]pick
 }
 
 func rules(builtin bool, more, except string) (ruleset, error) {
@@ -179,7 +179,10 @@ func (r ruleset) classify(name string) (bool, string) {
 			return false, "旧版直连补充"
 		}
 	}
-	if _, key := r.communityGroup(name); key != "" {
+	if id, key := r.communityGroup(name); id != "" {
+		if id == "telegram" {
+			return true, "Telegram 专组"
+		}
 		return true, r.geo.info.Sources[key]
 	}
 	switch r.mode {
@@ -205,6 +208,9 @@ func (r ruleset) classify(name string) (bool, string) {
 func (r ruleset) communityGroup(name string) (string, string) {
 	if len(r.groups) == 0 || r.geo == nil {
 		return "", ""
+	}
+	if _, ok := r.groups["telegram"]; ok && telegramNames.hasSuffix(name) {
+		return "telegram", ""
 	}
 	for _, group := range groupSets {
 		if _, ok := r.groups[group.id]; !ok {
@@ -396,6 +402,10 @@ func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 	if !dest.Addr().Is4() || dest.Port() == 0 {
 		return
 	}
+	if telegramIP(dest.Addr()) {
+		a.relayTelegram(c, dest, a.dial.DialContext)
+		return
+	}
 	b := a.pool.pin(dest.Addr().As4())
 	if b == nil {
 		return
@@ -418,8 +428,11 @@ func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 		return
 	}
 	defer remote.Close()
+	a.pipe(c, c, remote, name, dest.Port(), node, via, direct)
+}
+func (a *app) pipe(c net.Conn, reader io.Reader, remote net.Conn, name string, port uint16, node, via string, direct bool) {
 	id := a.opened.Add(1)
-	f := a.meter.start(id, c.RemoteAddr(), name, dest.Port(), node, via, func() { _ = c.Close(); _ = remote.Close() })
+	f := a.meter.start(id, c.RemoteAddr(), name, port, node, via, func() { _ = c.Close(); _ = remote.Close() })
 	up, down := &a.meter.up, &a.meter.down
 	if direct {
 		up, down = nil, nil
@@ -430,7 +443,7 @@ func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		copyRelay(measuredWriter{remote, &f.up, up}, c)
+		copyRelay(measuredWriter{remote, &f.up, up}, reader)
 		// Outbound adapters may wrap the TCP connection. Forward FIN
 		// through the wrapper while leaving the response side readable.
 		_ = network.CloseWrite(remote)

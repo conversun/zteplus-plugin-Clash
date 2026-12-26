@@ -77,6 +77,25 @@ func TestSingBoxBoundary(t *testing.T) {
 	}
 }
 
+func TestSingBoxDisabledTLS(t *testing.T) {
+	raw := `{"outbounds":[{"type":"http","server":"example.org","server_port":80,"tls":{"enabled":false,"server_name":"","alpn":[],"insecure":false,"disable_sni":false}}]}`
+	c, e := parseCatalog([]byte(raw))
+	if e != nil || len(c.Items) != 1 || c.Items[0]["tls"] != nil {
+		t.Fatal("empty disabled TLS fields", e)
+	}
+	for _, bad := range []node{{"server_name": "example.org"}, {"insecure": true}, {"disable_sni": true}, {"alpn": []any{"h2"}}, {"utls": node{"enabled": true}}, {"server_name": false}, {"unknown": ""}} {
+		bad["enabled"] = false
+		if sbTLS(node{"type": "vmess"}, bad) {
+			t.Fatal(bad)
+		}
+	}
+	for _, n := range []node{{"type": "trojan"}, {"type": "hysteria2"}, {"type": "tuic"}, {"type": "anytls"}, {"type": "vless", "flow": "xtls-rprx-vision"}} {
+		if sbTLS(n, node{"enabled": false, "server_name": ""}) {
+			t.Fatal("TLS downgrade", n)
+		}
+	}
+}
+
 func TestSingBoxFields(t *testing.T) {
 	c, e := parseCatalog([]byte(`{"outbounds":[
  {"type":"vless","server":"2606:4700:4700::1111","server_port":443,"uuid":"00000000-0000-4000-8000-000000000001","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"example.com","utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,"public_key":"test","short_id":"01"}}},

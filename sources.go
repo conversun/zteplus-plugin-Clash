@@ -44,6 +44,7 @@ func readUsage(header string) (u usage) {
 }
 
 type source struct {
+	Pins           map[string]certBinding `json:",omitempty"`
 	ID, Title, URL string
 	Options        downloadOptions
 	Catalog        catalog
@@ -54,6 +55,7 @@ type source struct {
 
 // The active source stays at the top level to read 0.1.x without rewriting it.
 type settings struct {
+	Manual    manualConfig
 	Plan      plan
 	Favorites []pick
 	Policy    policy
@@ -75,7 +77,7 @@ type sourceView struct {
 }
 
 func (s source) view(issue string) sourceView {
-	return sourceView{s.Options, s.Catalog.Notes, s.ID, s.Title, s.Catalog.SingBox, s.URL != "", s.Updated, s.Usage, s.Interval, labels(s.Catalog), s.Catalog.Skipped, issue}
+	return sourceView{s.Options, s.Catalog.Notes, s.ID, s.Title, s.Catalog.SingBox, s.URL != "", s.Updated, s.Usage, s.Interval, s.labels(), s.Catalog.Skipped, issue}
 }
 func (s settings) all() []source {
 	if len(s.Catalog.Items) == 0 {
@@ -94,7 +96,7 @@ func (s settings) find(id string) (source, bool) {
 	}
 	return source{}, false
 }
-func (s source) get(name string) node {
+func (s source) rawNode(name string) node {
 	for _, n := range s.Catalog.Items {
 		if n["name"] == name {
 			return n
@@ -117,6 +119,9 @@ func (s settings) valid() error {
 	}
 	for _, src := range list {
 		count += len(src.Catalog.Items)
+		if err := src.validatePins(); err != nil {
+			return err
+		}
 		if err := src.Options.validate(); err != nil {
 			return err
 		}
@@ -236,7 +241,7 @@ func (a *app) preview(ctx context.Context, in request, saved settings, version i
 	a.draft = &src
 	a.ticket = token()
 	a.expires = time.Now().Add(10 * time.Minute)
-	return map[string]any{"Ticket": a.ticket, "Nodes": labels(cat), "Skipped": cat.Skipped, "Preview": src.view("")}, nil
+	return map[string]any{"Ticket": a.ticket, "Nodes": src.labels(), "Skipped": cat.Skipped, "Preview": src.view("")}, nil
 }
 
 func (a *app) sourceAction(path string, in request) error {
@@ -271,8 +276,8 @@ func (a *app) sourceAction(path string, in request) error {
 		}
 	case "/remove":
 		if src.ID == s.ID {
-			if s.Policy.Enabled {
-				return errors.New("请先切换到其他来源或暂停分流")
+			if s.Policy.Enabled || s.Manual.Enabled {
+				return errors.New("请先切换到其他来源或暂停所有代理")
 			}
 			s.source = source{}
 			s.Policy.Choice = ""
@@ -353,6 +358,7 @@ func (a *app) background(ctx context.Context) {
 		case now := <-ticker.C:
 			a.meter.sample(now)
 			a.reapIdle(now)
+			a.sampleEvents(now, false)
 			tick++
 			if tick%30 == 0 {
 				go a.scheduled(ctx, now, fetch)
@@ -406,11 +412,16 @@ func (a *app) scheduled(ctx context.Context, now time.Time, download func(contex
 		err = a.commitSource(next, "")
 	}
 	if err != nil {
+		a.events.operation("定时更新", err)
 		a.issues[next.ID] = "更新失败，保留原配置，1 小时后重试"
+		if errors.Is(err, errBindingChanged) {
+			a.issues[next.ID] = err.Error()
+		}
 		a.retryAt[next.ID] = now.Add(time.Hour)
 		a.serial.Add(1)
 		return
 	}
+	a.events.operation("定时更新", nil)
 	delete(a.issues, next.ID)
 	delete(a.retryAt, next.ID)
 }

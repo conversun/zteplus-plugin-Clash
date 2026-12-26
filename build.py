@@ -103,13 +103,13 @@ def archive(version):
     paths = [Path(name) for name in (
         "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "build.py", "go.mod",
         "go.sum", "smoke.cjs", "lanroute.pub", ".gitignore", ".gitattributes",
-        ".github/workflows/build.yml", "CHANGELOG.md", "REVIEW.md",
+        ".github/workflows/build.yml", "CHANGELOG.md", "REVIEW.md", "MAINTENANCE.md", "AGENTS.md",
     )]
     paths.extend([Path("sync_rules.py"), Path("geosite/lock.json"), Path("geosite/README.md")])
     paths.extend(Path("geosite").glob("*.mrs"))
     paths.extend(Path(".").glob("*.go"))
     paths.extend(Path("package") / name for name in PAYLOAD)
-    paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png", "rules.png"))
+    paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png", "rules.png", "logs.png"))
     with zipfile.ZipFile(OUT / f"lanroute-{version}-source.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(paths):
             z.write(f, "zteplus-plugin-Clash/" + f.as_posix())

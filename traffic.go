@@ -158,7 +158,7 @@ func resident() (uint64, uint64) {
 	defer f.Close()
 	return readResident(f)
 }
-func (a *app) metrics(details bool) any {
+func (a *app) metrics(details bool) map[string]any {
 	rss, peak := resident()
 	samples := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}, {Name: "/gc/cycles/total:gc-cycles"}, {Name: "/gc/gomemlimit:bytes"}}
 	metrics.Read(samples)
@@ -178,7 +178,8 @@ func (a *app) metrics(details bool) any {
 	return map[string]any{
 		"RSS": rss, "PeakRSS": peak, "GoLimit": samples[2].Value.Uint64(),
 		"Profile": a.profile, "Heap": samples[0].Value.Uint64(), "GC": samples[1].Value.Uint64(), "Capacity": cap(a.slots), "Slots": len(a.slots), "Refused": a.refused.Load(), "IdleClosed": a.idleClosed.Load(),
-		"Mappings": used, "MappingLimit": poolLimit, "PoolFull": full, "DNSRetried": a.dnsRetried.Load(), "DNSFailed": a.dnsFailed.Load(),
+		"TelegramDirectFailed": a.telegramDirectFailed.Load(),
+		"Mappings":             used, "MappingLimit": poolLimit, "PoolFull": full, "DNSRetried": a.dnsRetried.Load(), "DNSFailed": a.dnsFailed.Load(),
 		"Health": a.health(), "History": append([]point{}, m.history...), "Up": m.up.Load(), "Down": m.down.Load(), "Connections": rows,
 		"Hits": a.hits.Load(), "Bypass": a.bypass.Load(), "Active": a.active.Load(), "Opened": a.opened.Load(), "Failed": a.failed.Load(), "Uptime": int64(time.Since(a.started).Seconds()), "Serial": a.serial.Load()}
 }

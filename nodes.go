@@ -34,14 +34,18 @@ func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
 		return nil, e
 	}
 	defer p.Close()
+	return probeAdapter(ctx, p, &observed)
+}
+func probeAdapter(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32) (map[string]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	started := time.Now()
 	const target = "www.gstatic.com"
 	c, e := p.DialContext(ctx, &C.Metadata{Host: target, DstPort: 443, NetWork: C.TCP, Type: C.REDIR})
 	if e != nil {
-		return nil, transportError(e, "节点连接或认证失败，请检查节点参数与网络")
+		return nil, fmt.Errorf("连接节点 · %w", transportError(e, "节点连接或认证失败，请检查节点参数与网络"))
 	}
+	connected := time.Since(started).Milliseconds()
 	defer c.Close()
 	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
 	defer stop()
@@ -49,7 +53,7 @@ func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
 	_ = c.SetDeadline(deadline)
 	link := tls.Client(c, &tls.Config{ServerName: target, RootCAs: ca.GetCertPool(), MinVersion: tls.VersionTLS12})
 	if e = link.HandshakeContext(ctx); e != nil {
-		return nil, transportError(e, "测试站点 TLS 握手失败，请检查节点连接")
+		return nil, fmt.Errorf("经节点访问 www.gstatic.com · %w", transportError(e, "TLS 握手失败，请检查出口连通性"))
 	}
 	if _, e = io.WriteString(link, "GET /generate_204 HTTP/1.1\r\nHost: "+target+"\r\nConnection: close\r\n\r\n"); e != nil {
 		return nil, errors.New("测试请求未发送成功")
@@ -58,15 +62,16 @@ func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
 	if _, e = io.ReadFull(link, prefix[:]); e != nil || !strings.HasPrefix(string(prefix[:]), "HTTP/1.1 204 ") {
 		return nil, errors.New("测试站点未返回 204，请尝试其他节点")
 	}
-	return map[string]int64{"Millis": time.Since(started).Milliseconds(), "IPVersion": int64(observed.Load())}, nil
+	return map[string]int64{"ConnectMillis": connected, "Millis": time.Since(started).Milliseconds(), "IPVersion": int64(observed.Load())}, nil
 }
 
 type node = map[string]any
 type catalog struct {
-	SingBox bool `json:",omitempty"`
-	Items   []node
-	Skipped int
-	Notes   map[string]int `json:",omitempty"`
+	VerifyRequired []int `json:",omitempty"`
+	SingBox        bool  `json:",omitempty"`
+	Items          []node
+	Skipped        int
+	Notes          map[string]int `json:",omitempty"`
 }
 type probeFamily struct{}
 type serverDialer struct {
@@ -126,7 +131,7 @@ func fetch(ctx context.Context, addr string, d serverDialer, quota *usage) ([]by
 	req.Header.Set("User-Agent", agent)
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, transportError(err, "订阅下载失败，请检查更新路径、HTTPS 服务或改用本地文件")
+		return nil, fmt.Errorf("下载订阅 · %w", transportError(err, "订阅下载失败，请检查更新路径、HTTPS 服务或改用本地文件"))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
@@ -259,9 +264,7 @@ func parseCatalog(raw []byte) (catalog, error) {
 		if n["dialer-proxy"] != nil || n["private-key"] != nil || n["certificate"] != nil {
 			continue
 		}
-		if strings.EqualFold(fmt.Sprint(n["skip-cert-verify"]), "true") {
-			out.Notes["已忽略跳过证书校验的请求"]++
-		}
+		verifyRequired := strings.EqualFold(fmt.Sprint(n["skip-cert-verify"]), "true")
 		for k := range n {
 			if !allowed[k] {
 				delete(n, k)
@@ -271,6 +274,14 @@ func parseCatalog(raw []byte) (catalog, error) {
 			continue
 		}
 		n["port"] = port
+		if supportsPin(n) && n["fingerprint"] != nil && n["fingerprint"] != "" {
+			fp, _ := n["fingerprint"].(string)
+			if _, err := fingerprint(fp); err != nil {
+				out.Notes["字段无效或不兼容"]--
+				out.Notes[errFingerprint.Error()]++
+				continue
+			}
+		}
 		if kind == "vmess" {
 			if n["alterId"] == nil {
 				n["alterId"] = 0
@@ -278,6 +289,10 @@ func parseCatalog(raw []byte) (catalog, error) {
 			if n["cipher"] == nil {
 				n["cipher"] = "auto"
 			}
+		}
+		if verifyRequired {
+			out.VerifyRequired = append(out.VerifyRequired, len(out.Items))
+			out.Notes["已忽略跳过证书校验的请求"]++
 		}
 		out.Items = append(out.Items, n)
 		seen[name] = true
@@ -289,7 +304,7 @@ func parseCatalog(raw []byte) (catalog, error) {
 	}
 	if len(out.Items) == 0 {
 		for reason, count := range out.Notes {
-			if count == out.Skipped && strings.HasPrefix(reason, "XHTTP") {
+			if count == out.Skipped && (strings.HasPrefix(reason, "XHTTP") || reason == errFingerprint.Error()) {
 				return out, errors.New(reason)
 			}
 		}
@@ -306,6 +321,7 @@ func makeProxy(n node, d C.Dialer) (proxy C.ProxyAdapter, err error) {
 			err = bad
 		}
 	}()
+	n = tlsNode(n)
 	b := O.BasicOption{DialerForAPI: d}
 	decoder := structure.NewDecoder(structure.Option{TagName: "proxy", WeaklyTypedInput: true, KeyReplacer: structure.DefaultKeyReplacer})
 	switch n["type"] {

@@ -292,6 +292,11 @@ progress::-moz-progress-bar {
   flex-direction: column;
   gap: 10px;
 }
+#manualPanel .inset, .probeError {
+  overflow-wrap: anywhere;
+}
+#manualPanel input { width: 100%; min-width: 0; }
+#manualPassword { font-family: monospace; user-select: all; }
 .nodeCard b {
   font-size: 15px;
 }
@@ -478,7 +483,7 @@ footer small {
   gap: 12px;
 }
 #routeStrip {
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
 }
 #routeStrip button,
@@ -695,3 +700,42 @@ footer small {
 #familyFilter, #batchRange {width:auto; max-width:100%}
 #resources summary .badge {vertical-align:middle}
 #ruleImportResult {overflow-wrap:anywhere}
+
+#exportText {
+  width: 100%;
+  resize: vertical;
+  font: 12px/1.65 monospace;
+  overflow-wrap: anywhere;
+}
+#eventList {
+  overflow: auto;
+  max-height: 58vh;
+}
+.logRow {
+  display: grid;
+  grid-template-columns: 125px auto 90px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  padding: 11px 0;
+  font-size: 13px;
+  border-top: 1px solid var(--line);
+}
+.logRow time {
+  color: var(--muted);
+  font-size: 12px;
+}
+#logSummary {
+  white-space: pre-line;
+}
+@media (max-width: 640px) {
+  .logRow {
+    grid-template-columns: auto auto 1fr;
+    gap: 7px;
+  }
+  .logRow span:last-child {
+    grid-column: 1 / -1;
+  }
+  #levels button {
+    padding-inline: 9px;
+  }
+}

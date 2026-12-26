@@ -267,8 +267,8 @@ func (a *app) download(ctx context.Context, src source, u *usage, fn func(contex
 		if live != nil {
 			defer a.release(live)
 		}
-		if live == nil || live.proxy == nil || live.engine == nil {
-			return nil, errors.New("当前未启用分流，请先启用已有出口或选择直连更新")
+		if live == nil || live.engine == nil || live.engine.adapters[live.engine.primary] == nil {
+			return nil, errors.New("请先启用全屋分流或手动代理，或选择直连更新")
 		}
 		d.via = live.engine.adapters[live.engine.status.Load().Selected]
 		if d.via == nil {

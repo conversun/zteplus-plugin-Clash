@@ -16,11 +16,12 @@ import (
 // A display name is unique only within its subscription.
 type pick struct{ Source, Name string }
 type plan struct {
-	Groups  map[string]pick
-	Devices map[string]pick
-	Auto    string
-	Minutes int
-	Backup  pick
+	Groups     map[string]pick
+	Devices    map[string]pick
+	Auto       string
+	Minutes    int
+	Backup     pick
+	ManualExit pick
 }
 type category struct{ ID, Title, Domains string }
 
@@ -32,6 +33,7 @@ var categories = []category{
 	{"games", "游戏平台", "steampowered.com steamcommunity.com steamstatic.com steamcontent.com steamgames.com epicgames.com unrealengine.com xboxlive.com xbox.com playstation.com playstation.net nintendo.com battle.net blizzard.com"},
 	{"dev", "开发工具", "github.com github.io githubassets.com githubusercontent.com ghcr.io github.dev gitlab.com docker.io docker.com dockerstatic.com registry.k8s.io pkg.go.dev golang.org go.dev stackoverflow.com stackexchange.com npmjs.com jsdelivr.net"},
 	{"social", "社交消息", "x.com twitter.com t.co twimg.com facebook.com fbcdn.net fb.com instagram.com cdninstagram.com threads.net threads.com whatsapp.net whatsapp.com messenger.com discord.com discord.gg discordapp.com discordapp.net reddit.com redd.it redditmedia.com redditstatic.com telegram.org t.me telegra.ph telegram.me telesco.pe signal.org"},
+	{"telegram", "Telegram", telegramDomains},
 }
 
 func (s settings) primary() pick { return pick{s.ID, s.Policy.Choice} }
@@ -54,6 +56,9 @@ func (p plan) targets() map[pick]bool {
 		if v != (pick{}) {
 			out[v] = true
 		}
+	}
+	if p.ManualExit != (pick{}) {
+		out[p.ManualExit] = true
 	}
 	if p.Auto != "" {
 		out[p.Backup] = true
@@ -110,7 +115,7 @@ func (s settings) validatePlan() error {
 	}
 	for v := range targets {
 		if s.lookup(v) == nil {
-			return errors.New("策略引用的节点将不可用，请先调整应用、设备或备用节点设置")
+			return errors.New("策略引用的节点将不可用，请先调整应用、设备、手动代理或备用节点设置")
 		}
 	}
 	return nil
@@ -132,6 +137,7 @@ func compilePolicy(p policy, plan plan, active bool) (matcher, error) {
 	if e != nil {
 		return matcher{}, e
 	}
+	r.directTelegram = p.DirectTelegram
 	switch p.Mode {
 	case "community", "outside", "global":
 		if !active {
@@ -249,7 +255,7 @@ func (a *app) build(s settings) (*live, error) {
 	if s.Policy.Enabled && !hasProxy {
 		return nil, errors.New("请先选择分流域名")
 	}
-	if s.Policy.Enabled && s.Policy.Choice == "" {
+	if (s.Policy.Enabled || s.Manual.Enabled) && s.Policy.Choice == "" {
 		return nil, errors.New("请先导入并选择节点")
 	}
 	e := &engine{primary: s.primary(), plan: s.Plan, matcher: m, adapters: make(map[pick]C.ProxyAdapter)}
@@ -274,13 +280,15 @@ func (a *app) build(s settings) (*live, error) {
 			e.close()
 			return nil, err
 		}
-		if s.Policy.Enabled {
+		if s.Policy.Enabled || s.Manual.Enabled && (v == e.primary || v == s.Plan.Backup || v == s.Plan.ManualExit) {
 			e.adapters[v] = proxy
 		} else {
 			_ = proxy.Close()
 		}
 	}
-	next.proxy = e.adapters[e.primary]
+	if s.Policy.Enabled {
+		next.proxy = e.adapters[e.primary]
+	}
 	return next, nil
 }
 func decide(mode string, main, backup pick, old pick, x, y int64) health {
@@ -331,8 +339,10 @@ func (a *app) watch(ctx context.Context, e *engine, s settings) {
 		if ctx.Err() != nil {
 			return
 		}
-		next := decide(e.plan.Auto, e.primary, e.plan.Backup, e.status.Load().Selected, x, y)
+		old := e.status.Load().Selected
+		next := decide(e.plan.Auto, e.primary, e.plan.Backup, old, x, y)
 		e.status.Store(&next)
+		a.events.switched(old, next, e.plan.Backup)
 		select {
 		case <-ctx.Done():
 			return
@@ -342,7 +352,7 @@ func (a *app) watch(ctx context.Context, e *engine, s settings) {
 }
 func (a *app) health() *health {
 	st := a.current.Load()
-	if st == nil || st.engine == nil || st.proxy == nil || st.engine.plan.Auto == "" {
+	if st == nil || st.engine == nil || st.engine.adapters[st.engine.primary] == nil || st.engine.plan.Auto == "" {
 		return nil
 	}
 	return st.engine.status.Load()

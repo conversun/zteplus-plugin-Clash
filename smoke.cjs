@@ -18,7 +18,7 @@ const child = spawn(exe, [], {
     ...process.env,
     RPKG_DATA_DIR: dir,
     RPKG_PKG_DIR: path.resolve("package"),
-    RPKG_LAN_IP: "127.0.0.1",
+    RPKG_LAN_IP: "127.0.0.2",
     RPKG_UPSTREAM_DNS: "127.0.0.1:49511",
   },
   stdio: "inherit",
@@ -41,10 +41,12 @@ const child = spawn(exe, [], {
         errors.push("external request blocked");
         return r.abort();
       }
+      if (url.pathname === "/api/v1/rpkg-sdk/context")
+        return r.fulfill({ json: { version: "2.3.1", lan_ip: "do-not-leak", usb_mount: "secret-store" } });
       if (url.pathname.startsWith("/api/v1/rpkg-sdk/"))
         return r.fulfill({
           path:
-            "../zteplus/src/zteplus/internal/server/assets/rpkg-" +
+            path.join(process.env.ZTEPLUS_SOURCE || "../zteplus", "src/zteplus/internal/server/assets/rpkg-") +
             path.basename(url.pathname),
         });
       return r.continue();
@@ -124,11 +126,66 @@ const child = spawn(exe, [], {
     await page.waitForSelector("#commit");
     assert.match(await page.textContent("#choice"), /VLESS \+ XHTTP/);
     await click("#commit");
+    await tab("nodes");
+    await click("[data-pin]");
+    await page.setViewportSize({ width: 320, height: 812 });
+    await fit("certificate editor");
+    await page.setViewportSize({ width: 1010, height: 940 });
+    await page.fill("#pinValue", "chrome");
+    await click("#pinSave");
+    assert.equal(await page.isVisible("#pinPanel"), true);
+    await page.fill("#pinValue", "AB".repeat(32));
+    await click("#pinSave");
+    await page.reload();
+    await page.waitForSelector("#mode");
+    await tab("nodes");
+    assert.match(await page.textContent("#list"), /手动绑定 SHA-256 · abababababab/);
+    await click("[data-pin]");
+    await click("#pinClear");
+    assert.match(await page.textContent("#list"), /系统信任库/);
     await tab("sources");
     await click("#library article:first-child [data-action=remove]");
     await click("[data-action=confirm]");
     console.log("VLESS + XHTTP preview, save and removal OK");
     await add("主力");
+    await tab("home");
+    assert.equal(await page.isVisible("#manualSecret"), false);
+    await page.fill("#manualClient", "127.0.0.1");
+    await click("#manualSave");
+    await page.waitForSelector("#manualSecret");
+    assert.equal(await page.textContent("#mode"), "仅手动代理");
+    const initial = await page.inputValue("#manualPassword");
+    assert.equal(initial.length, 32);
+    await click("#hidePassword");
+    assert.equal(await page.inputValue("#manualPassword"), "");
+    await click("#manualRotate");
+    await click("#cancelRotate");
+    assert.equal(await page.isVisible("#manualConfirm"), false);
+    await click("#manualRotate");
+    await click("#confirmRotate");
+    const rotated = await page.inputValue("#manualPassword");
+    assert(rotated.length === 32 && rotated !== initial);
+    await tab("nodes");
+    assert.equal(await page.inputValue("#manualPassword"), "");
+    await page.route(origin + "/probe", r => r.fulfill({
+      status: 400, json: {error:"经节点访问 www.gstatic.com · TLS 证书链不受信任"}
+    }), {times:1});
+    await click("#batch");
+    await page.locator("#list .probeError").getByText(/www\.gstatic\.com.*不受信任/).waitFor();
+    await tab("home");
+    await click("#changeAuto");
+    assert.equal(await page.textContent("#mode"), "全屋 + 手动");
+    await click("#changeAuto");
+    assert.equal(await page.textContent("#mode"), "仅手动代理");
+    await click("#manualOff");
+    assert.equal(await page.textContent("#mode"), "直连中");
+    await click("#manualSave");
+    assert.equal(await page.isVisible("#manualSecret"), false);
+    await click("#changeAuto");
+    await click("#toggle");
+    await page.getByText("直连中", {exact:true}).waitFor();
+    assert.equal(await page.isVisible("#manualOff"), false);
+    console.log("Manual proxy, password rotation, batch TLS errors and pause OK");
     await page.getByText("直连中", { exact: true }).waitFor();
     await click("#toggle");
     await page.waitForSelector("#mode.green");
@@ -158,6 +215,44 @@ const child = spawn(exe, [], {
     await click("#toggle");
     await page.waitForSelector("#mode.green");
     console.log("Pause during pending probe and resource metrics OK");
+    await tab("logs");
+    await page.waitForSelector("#detailLog:enabled");
+    await click("#detailLog");
+    assert.match(await page.textContent("#detailLog"), /停止/);
+    await tab("home");
+    await click("#toggle");
+    await click("#toggle");
+    await tab("logs");
+    await click('#levels [data-level="信息"]');
+    await page.locator("#eventList").getByText("暂停", {exact: true}).waitFor();
+    await click('#levels [data-level="警告"]');
+    assert.doesNotMatch(await page.textContent("#eventList"), /操作成功/);
+    await click('#levels [data-level=""]');
+    await click("#logPreview");
+    await page.setViewportSize({ width: 320, height: 812 });
+    await fit("logs preview");
+    for (const format of ["md", "json"]) {
+      await click('[data-format="' + format + '"]');
+      const preview = await page.inputValue("#exportText");
+      assert.doesNotMatch(preview, /do-not-leak|secret-store|node\.example|Demo 01|主力|127\.0\.0/);
+      assert(!preview.includes(initial) && !preview.includes(rotated));
+      const hasContext = await page.evaluate(() => typeof window.ZTEPlusSDK.context === "function");
+      const hostVersion = hasContext ? "2.3.1" : "未知";
+      assert(preview.includes(hostVersion));
+      assert.match(preview, /暂停/);
+      if (format === "json") assert.equal(JSON.parse(preview).环境.ZTEPlus, hostVersion);
+      else assert.match(preview, /^# 岚路诊断报告/);
+      const [file] = await Promise.all([page.waitForEvent("download"), page.click("#saveExport")]);
+      assert(file.suggestedFilename().endsWith("." + format));
+      assert.equal(fs.readFileSync(await file.path(), "utf8"), preview);
+    }
+    await click("#clearLog");
+    await click("#clearYes");
+    assert.equal(await page.inputValue("#exportText"), "");
+    assert.equal(await page.locator(".logRow").count(), 0);
+    await click("#detailLog");
+    await page.setViewportSize({ width: 1010, height: 940 });
+    console.log("Log filtering, clear, redaction and both file downloads OK");
     await tab("rules");
     assert.equal(await page.inputValue("#ruleMode"), "community");
     assert.match(await page.textContent("#ruleCounts"), /国内/);
@@ -197,12 +292,20 @@ const child = spawn(exe, [], {
     await tab("strategy");
     await page.selectOption("#group-media", { index: 2 });
     await page.selectOption("#group-ai", { index: 2 });
+    await page.selectOption("#group-telegram", { index: 2 });
+    await page.selectOption("#manualExit", { index: 2 });
     await click("#addDevice");
     await page.fill("#devices input", "192.168.50.23");
     await click("#savePlan");
     await page.reload();
     await page.waitForSelector("#mode.green");
     await tab("rules");
+    await page.fill("#domain", "149.154.167.51");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /走代理.*Telegram.*主力/);
+    await page.uncheck("#telegramIP");
+    await click("#check");
+    assert.match(await page.textContent("#match"), /直连.*Telegram IPv4/);
     await page.fill("#domain", "cdn.steamcontent.com");
     await click("#check");
     await page.locator("#match").getByText("直连").waitFor();
@@ -221,6 +324,8 @@ const child = spawn(exe, [], {
     await page.waitForSelector("#mode.green");
     await tab("rules");
     assert.equal(await page.isChecked("#directGames"),true);
+    assert.equal(await page.isChecked("#telegramIP"),false);
+    assert.match(await page.textContent("#manualTarget"), /固定出口.*主力/);
     await page.fill("#domain", "chatgpt.com");
     await click("#check");
     await page
@@ -234,6 +339,9 @@ const child = spawn(exe, [], {
     assert.equal(await page.inputValue("#devices input"), "192.168.50.23");
     await page.selectOption("#group-media", { index: 0 });
     await page.selectOption("#group-ai", { index: 0 });
+    assert.ok(await page.inputValue("#manualExit"));
+    await page.selectOption("#group-telegram", { index: 0 });
+    await page.selectOption("#manualExit", { index: 0 });
     await click("#devices .btn");
     await click("#savePlan");
     console.log(
@@ -344,6 +452,7 @@ const child = spawn(exe, [], {
     );
     const demoPick = (i) => ({ Source: "demo", Name: locations[i] });
     const demo = {
+      Manual: {Enabled:false, Client:"", Host:"192.168.50.1", Port:"7890", User:"lanroute"},
       Categories: categories,
       Community: await page.evaluate(async () => (await window.ZTEPlusSDK.api("status")).Community),
       Favorites: [demoPick(0), demoPick(2), demoPick(3)],
@@ -353,6 +462,7 @@ const child = spawn(exe, [], {
           ai: demoPick(4),
           media: demoPick(2),
           games: demoPick(3),
+          telegram: demoPick(0),
         },
         Devices: { "192.168.50.26": demoPick(2), "192.168.50.36": {} },
         Auto: "fallback",
@@ -374,6 +484,8 @@ const child = spawn(exe, [], {
           Nodes: locations.map((Name, i) => ({
             Name,
             Kind: ["vless", "trojan", "ss"][i % 3],
+            TLS: i % 3 === 2 ? "" : "系统信任库",
+            TLSName: "指定 TLS 名称",
           })),
         },
       ],
@@ -466,7 +578,7 @@ const child = spawn(exe, [], {
     );
     await page.route(origin + "/probe", (r) =>
       r.fulfill({
-        json: { Millis: [36, 42, 72, 93, 167, 78, 174, 205, 223][probes++] },
+        json: { ConnectMillis: 18, Millis: [36, 42, 72, 93, 167, 78, 174, 205, 223][probes++] },
       }),
     );
     await page.setViewportSize({ width: 1100, height: 760 });
@@ -483,6 +595,7 @@ const child = spawn(exe, [], {
     await tab("nodes");
     await click("#batch");
     assert.equal(probes, 9);
+    assert.match(await page.textContent("#list"), /取得出站连接 18 ms/);
     await page.screenshot({ path: "dist/nodes.png", fullPage: true });
     await tab("home");
     assert.equal(await page.isVisible("#offline"), false);
@@ -495,6 +608,23 @@ const child = spawn(exe, [], {
     await page.screenshot({ path: "dist/preview.png", fullPage: true });
     await click("#diagnose");
     assert.match(await page.textContent("#report"), /模拟检测成功/);
+    const eventsDemo = [
+      ["切换", "自动切换", "已切换至备用节点", 1],
+      ["警告", "自动检测", "主节点检测失败", 1],
+      ["错误", "连接节点", "TLS 证书链不受信任", 1],
+      ["警告", "接入", "连接槽已满，拒绝新增连接", 8],
+    ].map(([Level, Stage, Message, Count], i) => ({
+      Level, Stage, Message, Count, At: 1798260600 - i * 62,
+    }));
+    await page.route(origin + "/events?*", (r) => r.fulfill({
+      json: { Version: 99, Total: eventsDemo.length, Remaining: 0, Events: eventsDemo },
+    }));
+    await tab("logs");
+    await page.locator(".logRow").first().waitFor();
+    await click("#logCheck");
+    assert.match(await page.textContent("#logResult"), /模拟检测成功/);
+    await page.screenshot({path: "dist/logs.png", fullPage: true});
+    await tab("home");
     await tab("strategy");
     await page.screenshot({ path: "dist/strategy.png", fullPage: true });
     await tab("flows");
@@ -517,6 +647,7 @@ const child = spawn(exe, [], {
         "strategy",
         "rules",
         "flows",
+        "logs",
         "home",
       ]) {
         await tab(t);
@@ -574,7 +705,12 @@ const child = spawn(exe, [], {
     await frame.locator("#domain").fill("www.github.com");
     await frame.locator("#check").click();
     await frame.locator("#match").getByText("直连").waitFor();
-    console.log("512 nodes, embedded SDK mount, live theme and form POST OK");
+    await frame.locator("#nav [data-tab=logs]").click();
+    await frame.locator("#logPreview").click();
+    await frame.locator("#exportText").waitFor();
+    const [download] = await Promise.all([page.waitForEvent("download"), frame.locator("#saveExport").click()]);
+    assert.equal(fs.readFileSync(await download.path(), "utf8"), await frame.locator("#exportText").inputValue());
+    console.log("512 nodes, embedded SDK mount, download, live theme and form POST OK");
     assert.deepEqual(errors, []);
     console.log(
       "Synthetic preview, batch probes, mobile dark mode and layout OK",
