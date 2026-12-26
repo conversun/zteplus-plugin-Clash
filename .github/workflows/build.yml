@@ -34,16 +34,16 @@ jobs:
         with:
           go-version: '1.27.5'
           cache-dependency-path: |
-            plugin/go.sum
+            plugin/src/go.sum
             zteplus/src/zteplus/go.sum
       - name: Check code and test concurrency
         run: |
-          bash -n package/bin/run.sh
-          node --check package/assets/app.js
-          go vet -mod=readonly -tags integration ./...
-          go test -mod=readonly -race -tags integration -count=1 ./...
+          bash -n src/package/bin/run.sh
+          node --check src/package/assets/app.js
+          go -C src vet -mod=readonly -tags integration ./...
+          go -C src test -mod=readonly -race -tags integration -count=1 ./...
       - name: Build and check unsigned ARM64 package
-        run: python3 build.py --source-zip
+        run: python3 tools/build.py --source-zip
       - name: Save test artifacts
         if: github.event_name != 'release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -67,5 +67,5 @@ jobs:
               m = json.load(t.extractfile("manifest.json"))
           assert m["id"] == "lanroute" and m["arch"] == "arm64"
           assert os.environ["GITHUB_REF_NAME"] == "v" + m["version"]
-          assert m["revision"] == json.load(open("package/manifest.json"))["revision"]
+          assert m["revision"] == json.load(open("src/package/manifest.json"))["revision"]
           PY

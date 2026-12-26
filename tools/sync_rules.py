@@ -8,7 +8,7 @@ import re
 import time
 from urllib.request import urlopen
 
-ROOT = Path(__file__).resolve().parent / "geosite"
+ROOT = Path(__file__).resolve().parents[1] / "src" / "geosite"
 REPO = "MetaCubeX/meta-rules-dat"
 API = "https://api.github.com/repos/" + REPO
 # The CN snapshot is the same full split set used by OpenClash.

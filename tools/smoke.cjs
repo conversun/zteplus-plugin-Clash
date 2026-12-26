@@ -4,20 +4,23 @@ const fs = require("node:fs"),
   path = require("node:path"),
   assert = require("node:assert/strict");
 const { spawn, execFileSync } = require("node:child_process");
-const { chromium } = require("../zteplus/site/node_modules/playwright");
+const root = path.resolve(__dirname, "..");
+const host = path.resolve(process.env.ZTEPLUS_SOURCE || path.join(root, "../zteplus"));
+const { chromium } = require(path.join(host, "site/node_modules/playwright"));
+process.chdir(root);
 fs.mkdirSync("dist", { recursive: true });
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lanroute-ui-"));
 const exe = path.join(
   dir,
   process.platform === "win32" ? "route.exe" : "route",
 );
-execFileSync("go", ["build", "-o", exe, "."]);
+execFileSync("go", ["-C", "src", "build", "-o", exe, "."]);
 const child = spawn(exe, [], {
   windowsHide: true,
   env: {
     ...process.env,
     RPKG_DATA_DIR: dir,
-    RPKG_PKG_DIR: path.resolve("package"),
+    RPKG_PKG_DIR: path.resolve("src/package"),
     RPKG_LAN_IP: "127.0.0.2",
     RPKG_UPSTREAM_DNS: "127.0.0.1:49511",
   },
@@ -46,7 +49,7 @@ const child = spawn(exe, [], {
       if (url.pathname.startsWith("/api/v1/rpkg-sdk/"))
         return r.fulfill({
           path:
-            path.join(process.env.ZTEPLUS_SOURCE || "../zteplus", "src/zteplus/internal/server/assets/rpkg-") +
+            path.join(host, "src/zteplus/internal/server/assets/rpkg-") +
             path.basename(url.pathname),
         });
       return r.continue();

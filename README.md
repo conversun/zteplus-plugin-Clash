@@ -82,7 +82,7 @@ python3 -I /path/to/zteplus/tools/verify_rpkg.py --in lanroute-arm64.rpkg --pub 
 
 **代理列表是精简版。** 旧版列表补充了社区规则未覆盖的域名，包括 Cursor、Notion、GitLab 和 Pages。关闭内置列表也会关闭这个补充。pypi.org 在旧版及当前默认列表中均未收录。若需要它走代理，可将其加入「额外代理」或为「开发工具」指定节点。需要更广覆盖时可选「国内域名直连，其他代理」，并留意未收录的国内流量。
 
-内置 [MetaCubeX 的 13 份域名规则](geosite/README.md)，按需加载，随插件更新。分流按域名判断，不查询 IP 归属地。刷新订阅只更新节点。
+内置 [MetaCubeX 的 13 份域名规则](src/geosite/README.md)，按需加载，随插件更新。分流按域名判断，不查询 IP 归属地。刷新订阅只更新节点。
 
 1. 社区规则先保护保留和私有域名，再看自定义规则、游戏平台域名直连（可选）、国内直连（全域名模式跳过）、指定应用、模式默认处理。自定义精确匹配优先，其次按最长后缀，同名同级时直连优先。每栏上限 64 KiB。本地文本文件上限 512 KiB，按所选目标栏导入，文件自带的策略名称不生效。未被 DNS 接管的域名不会进入设备策略。
 2. 接管后的 IPv4 TCP 连接先看设备 MAC、IPv4，再看应用策略，最后使用默认出口。社区分类重叠时按 Telegram、AI 服务、游戏平台、影音娱乐、社交消息、开发工具、Google 的顺序选择已指定节点的组。影音组额外排除游戏库命中项，与是否指定游戏节点无关。可展开查看来源。设为跟随默认会移除该组的独立规则。游戏主要覆盖商城等 TCP 服务。
@@ -192,14 +192,16 @@ proxies:
 
 ## 构建和验证
 
-同级目录放置 [zteplus 源码](https://github.com/MiohalationM/zteplus/tree/374ea90080f820ccd57a701039c206c0da0a1baa)，或设置 ZTEPLUS_SOURCE 指向其根目录。安装 Go 1.26+ 和 Python 3.10+，在本目录执行 `python build.py`。首次构建需要访问 Go 模块源，版本由 go.mod / go.sum 固定。未签名的本地构建输出在 dist/unsigned。启动脚本需要宿主提供 xzcat 或 BusyBox xzcat。
+[源码与测试](src/) · [插件清单与面板](src/package/) · [内置规则](src/geosite/) · [构建工具](tools/) · [界面截图与许可](docs/)
 
-- 构建前自动离线校验内置规则文件。上游版本、数据来源和维护命令见 [geosite/README.md](geosite/README.md)。
-- `go test -race ./...` 和 `go vet ./...` 覆盖旧配置加载、规则、节点构造、模拟 SOCKS5 往返、根证书、自动更新失败和重试、流量统计与连接隐私等。
-- `go test -mod=readonly -tags integration -run TestQUICLoopback ./...` 验证 Hysteria2 与 TUIC 本地握手、TCP 回显和 UDP 套接字释放。
-- `node smoke.cjs` 使用同级 zteplus/site 的 Playwright 和 Chromium，以临时目录及模拟配置验证本地 API、面板主题、移动布局、切换来源和重载。预览截图使用模拟数据，不包含在 RPKG 内。
-- 构建检查 ARM64 ELF、XZ 往返、主仓 Go lint / pack / verify 和 Python verify_rpkg。使用 `python build.py --source-zip` 可额外打包源码。升级校验与本地测试不能覆盖实际路由器的资源、内核转发或真实订阅连通性。
+同级目录放置 [zteplus 源码](https://github.com/MiohalationM/zteplus/tree/374ea90080f820ccd57a701039c206c0da0a1baa)，或设置 ZTEPLUS_SOURCE 指向其根目录。安装 Go 1.26+ 和 Python 3.10+，在仓库根目录执行 `python tools/build.py`。首次构建需要访问 Go 模块源，版本由 src/go.mod 和 src/go.sum 固定。未签名的本地构建输出在 dist/unsigned。启动脚本需要宿主提供 xzcat 或 BusyBox xzcat。
 
-GitHub Actions 仅构建未签名的测试包，在正式版本发布后核验发行附件。正式发布者在本地执行 `python build.py --key <仓库外的发布密钥路径>`，输出到 dist/release。自行发布分支时请使用自己的密钥对，并同步更新公钥和指纹。不要提交私钥、订阅、个人配置或路由器数据。
+- 构建前自动离线校验内置规则文件。上游版本、数据来源和维护命令见 [geosite/README.md](src/geosite/README.md)。
+- `go -C src test -race ./...` 和 `go -C src vet ./...` 覆盖旧配置加载、规则、节点构造、模拟 SOCKS5 往返、根证书、自动更新失败和重试、流量统计与连接隐私等。
+- `go -C src test -mod=readonly -tags integration -run TestQUICLoopback ./...` 验证 Hysteria2 与 TUIC 本地握手、TCP 回显和 UDP 套接字释放。
+- `node tools/smoke.cjs` 使用同级 zteplus/site 的 Playwright 和 Chromium，以临时目录及模拟配置验证本地 API、面板主题、移动布局、切换来源和重载。预览截图使用模拟数据，不包含在 RPKG 内。
+- 构建检查 ARM64 ELF、XZ 往返、主仓 Go lint / pack / verify 和 Python verify_rpkg。使用 `python tools/build.py --source-zip` 可额外打包源码。升级校验与本地测试不能覆盖实际路由器的资源、内核转发或真实订阅连通性。
 
-项目按 GPL-3.0 提供。依赖版本见 go.mod，许可证见 LICENSE 和 THIRD_PARTY_NOTICES.txt。
+GitHub Actions 仅构建未签名的测试包，在正式版本发布后核验发行附件。正式发布者在本地执行 `python tools/build.py --key <仓库外的发布密钥路径>`，输出到 dist/release。自行发布分支时请使用自己的密钥对，并同步更新公钥和指纹。不要提交私钥、订阅、个人配置或路由器数据。
+
+项目按 GPL-3.0 提供。依赖版本见 [go.mod](src/go.mod)，许可证见 [LICENSE](LICENSE) 和 [第三方许可声明](docs/THIRD_PARTY_NOTICES.txt)。

@@ -2,8 +2,8 @@ LanRoute — Linux ARM64 dependency notices
 
 ------ MetaCubeX/meta-rules-dat 8b7549438a0fcd7d7c925b1d7fc0351402774eb6 ------
 Embedded GeoSite domain rule sets, distributed with the upstream GPL v3
-license text in LICENSE. See geosite/README.md for data origin and credits,
-and geosite/lock.json for the individual source paths and digests.
+license text in ../LICENSE. See ../src/geosite/README.md for data origin and credits,
+and ../src/geosite/lock.json for the individual source paths and digests.
 
 ------ github.com/andybalholm/brotli v1.1.1 ------
 Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.

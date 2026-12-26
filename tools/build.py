@@ -11,7 +11,9 @@ import sys
 import tempfile
 import zipfile
 
-ROOT = Path(__file__).resolve().parent
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+SRC = ROOT / "src"
 HOST = Path(os.environ.get("ZTEPLUS_SOURCE", ROOT.parent / "zteplus")).resolve()
 OUT = ROOT / "dist"
 PUBLIC = ROOT / "lanroute.pub"
@@ -30,10 +32,10 @@ def verify(pkg, *extra):
 
 
 def build(tmp, key):
-    run(sys.executable, "-I", ROOT / "sync_rules.py")
+    run(sys.executable, "-I", TOOLS / "sync_rules.py")
     pkg = tmp / "package"
     for name in PAYLOAD:
-        src = ROOT / "package" / name
+        src = SRC / "package" / name
         dst = pkg / name
         dst.parent.mkdir(parents=True, exist_ok=True)
         dst.write_bytes(src.read_bytes().replace(b"\r\n", b"\n"))
@@ -44,10 +46,10 @@ def build(tmp, key):
     exe = tmp / ("rpkg.exe" if os.name == "nt" else "rpkg")
     run("go", "build", "-mod=readonly", "-trimpath", "-o", exe, "./cmd/rpkg",
         cwd=HOST / "src/zteplus")
-    run("go", "test", "-mod=readonly", "-count=1", "./...")
+    run("go", "test", "-mod=readonly", "-count=1", "./...", cwd=SRC)
     env = dict(os.environ, GOOS="linux", GOARCH="arm64", CGO_ENABLED="0")
     run("go", "build", "-mod=readonly", "-buildvcs=false", "-trimpath",
-        "-ldflags=-s -w", "-o", tmp / "lanroute", ".", env=env)
+        "-ldflags=-s -w", "-o", tmp / "lanroute", ".", cwd=SRC, env=env)
     binary = (tmp / "lanroute").read_bytes()
     if binary[:6] != b"\x7fELF\2\1" or binary[18:20] != b"\xb7\0":
         raise ValueError("Expected Linux ARM64 ELF")
@@ -95,15 +97,18 @@ def build(tmp, key):
 
 def archive(version):
     paths = [Path(name) for name in (
-        "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "build.py", "go.mod",
-        "go.sum", "smoke.cjs", "lanroute.pub", ".gitignore", ".gitattributes",
-        ".github/workflows/build.yml", "CHANGELOG.md",
+        ".gitattributes", ".gitignore", ".github/workflows/build.yml",
+        "README.md", "CHANGELOG.md", "LICENSE", "lanroute.pub",
+        "docs/THIRD_PARTY_NOTICES.txt",
+        "tools/build.py", "tools/smoke.cjs", "tools/sync_rules.py",
+        "src/go.mod", "src/go.sum", "src/geosite/lock.json", "src/geosite/README.md",
     )]
-    paths.extend([Path("sync_rules.py"), Path("geosite/lock.json"), Path("geosite/README.md")])
-    paths.extend(Path("geosite").glob("*.mrs"))
-    paths.extend(Path(".").glob("*.go"))
-    paths.extend(Path("package") / name for name in PAYLOAD)
-    paths.extend(Path("docs") / name for name in ("preview.png", "strategy.png", "nodes.png", "mobile.png", "rules.png", "logs.png"))
+    paths.extend(Path("src/geosite").glob("*.mrs"))
+    paths.extend(Path("src").glob("*.go"))
+    paths.extend(Path("src/package") / name for name in PAYLOAD)
+    paths.extend(Path("docs") / name for name in (
+        "preview.png", "strategy.png", "nodes.png", "mobile.png", "rules.png", "logs.png",
+    ))
     with zipfile.ZipFile(OUT / f"lanroute-{version}-source.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for f in sorted(paths):
             z.write(f, "zteplus-plugin-Clash/" + f.as_posix())
