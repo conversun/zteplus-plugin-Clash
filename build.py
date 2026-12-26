@@ -103,7 +103,7 @@ def archive(version):
     paths = [Path(name) for name in (
         "README.md", "LICENSE", "THIRD_PARTY_NOTICES.txt", "build.py", "go.mod",
         "go.sum", "smoke.cjs", "lanroute.pub", ".gitignore", ".gitattributes",
-        ".github/workflows/build.yml", "CHANGELOG.md", "REVIEW.md", "MAINTENANCE.md", "AGENTS.md",
+        ".github/workflows/build.yml", "CHANGELOG.md",
     )]
     paths.extend([Path("sync_rules.py"), Path("geosite/lock.json"), Path("geosite/README.md")])
     paths.extend(Path("geosite").glob("*.mrs"))

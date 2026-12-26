@@ -1,6 +1,6 @@
 # ZTEPlus Clash · 岚路 LanRoute
 
-[下载 ARM64 安装包](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest/download/lanroute-arm64.rpkg) · [发行说明与校验文件](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest) · [签名公钥](lanroute.pub) · [更新记录](CHANGELOG.md) · [维护决策](MAINTENANCE.md) · [验证记录](REVIEW.md)
+[下载 ARM64 安装包](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest/download/lanroute-arm64.rpkg) · [发行说明与校验文件](https://github.com/yfl520/zteplus-plugin-Clash/releases/latest) · [签名公钥](lanroute.pub) · [更新记录](CHANGELOG.md)
 
 岚路是支持 Clash / Mihomo 订阅及 sing-box JSON 节点导入的 ZTEPlus 社区插件，独立于 ZTEPlus 和 Mihomo 官方项目。通过路由器统一管理多个订阅，按域名、应用策略组或设备 MAC / IPv4 选择 TCP 出口。首次使用保持直连，自动检测和自动更新均由用户选择开启。
 
@@ -50,8 +50,6 @@ proxies:
 
 修订号 14，沿用 v0.3.2 的发布公钥。升级后请核对新增的 Telegram 转发范围和局域网 TCP 7890 授权。从 v0.3.2 升级时，手动代理默认关闭。
 
-在 BE6800 Pro+ 和 ZTEPlus 2.3.2 上，已登录的 Telegram 手机客户端分别通过 SOCKS5 手动代理和全屋自动分流加载了新内容。测试范围和限制见[真机验证记录](REVIEW.md)。
-
 ### Telegram 全屋分流
 
 - 升级后请先核对宿主网络授权。清单在 Fake-IP 网段之外增加了 [Telegram 官方清单](https://core.telegram.org/resources/cidr.txt) 中的 9 个 IPv4 网段。客户端直接发起的 TCP 连接不需要先查 DNS。全屋分流开启时，默认按 `telegram.org` 的规则决定是否走代理。只想代理 Telegram 时，可在社区代理列表模式中关闭内置代理列表，移除其他额外代理规则和应用组指定节点，再单独指定 Telegram 组。
@@ -93,7 +91,7 @@ proxies:
 
 ## 从 v0.3.2 延续的功能
 
-标准档连接上限为 160，Go 内存软目标为 28 MiB。见[真机测试与升级记录](REVIEW.md)。截图使用模拟数据。
+标准档连接上限为 160，Go 内存软目标为 28 MiB。截图使用模拟数据。
 
 - 给影音指定节点时，游戏库中的域名不会进入影音组。若要让游戏商城和下载站尽量直连，在「规则」打开「游戏平台域名直连」并保存。该选项默认关闭，仅覆盖游戏库收录的域名。
 - 新装预选「社区代理列表，其他直连」，首次启用前仍然直连。内置 [MetaCubeX 的 13 份 MRS 规则及来源清单](geosite/README.md)，无需在路由器上下载或定期写入规则文件。
