@@ -292,8 +292,43 @@ progress::-moz-progress-bar {
   flex-direction: column;
   gap: 10px;
 }
-#manualPanel .inset, .probeError {
+#manualPanel .inset, .probeError, #poolSummary, #poolRankPanel, #poolConfig {
   overflow-wrap: anywhere;
+}
+.poolList {
+  max-height: 210px;
+  overflow: auto;
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+}
+.poolList label {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  margin: 0;
+}
+.poolList input[type="checkbox"] {
+  width: auto;
+  flex: none;
+}
+.poolRow {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+}
+#poolRankList .poolRow:first-child {
+  border-top: 0;
+  padding-top: 0;
 }
 #manualPanel input { width: 100%; min-width: 0; }
 #manualPassword { font-family: monospace; user-select: all; }

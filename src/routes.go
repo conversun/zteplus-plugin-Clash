@@ -422,11 +422,12 @@ func (a *app) relay(c net.Conn, dest netip.AddrPort) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	client, _, _ := net.SplitHostPort(c.RemoteAddr().String())
-	remote, node, via, direct, err := a.connect(ctx, s, client, name, dest.Port())
+	remote, node, via, direct, releaseExit, err := a.connectManaged(ctx, s, client, name, dest.Port())
 	if err != nil {
 		a.failed.Add(1)
 		return
 	}
+	defer releaseExit()
 	defer remote.Close()
 	a.pipe(c, c, remote, name, dest.Port(), node, via, direct)
 }

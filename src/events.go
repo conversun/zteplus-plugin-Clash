@@ -197,3 +197,21 @@ func (l *eventLog) switched(old pick, h health, backup pick) {
 		l.record(infoEvent, "自动检测", "主备检测通过")
 	}
 }
+
+func (l *eventLog) poolSwitched(old, next pick, reason string) {
+	if old == next {
+		return
+	}
+	msg := "已切换默认出口"
+	switch reason {
+	case "原出口复测失败":
+		msg = "原出口复测失败，已切换至可用候选"
+	case "发现更低延迟节点":
+		msg = "延迟优选已切换至更快候选"
+	}
+	l.mu.Lock()
+	l.last = nil
+	l.epoch++
+	l.append(time.Now(), "切换", "自动切换", msg, 1)
+	l.mu.Unlock()
+}

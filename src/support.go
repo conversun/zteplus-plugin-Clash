@@ -24,7 +24,8 @@ func protocolName(n node) string {
 
 func noteName(s string) string {
 	switch s {
-	case "无法解析的链接", "字段无效或不兼容", "名称重复", "非公网地址", "不支持的协议", "已忽略跳过证书校验的请求",
+	case badHops, hopIntervalNotice, badCertName, "无法解析的链接", "字段无效或不兼容", "名称重复", "非公网地址", "不支持的协议", "已忽略跳过证书校验的请求",
+		"不支持的插件", "不支持的传输方式", "不支持链式出站",
 		"已跳过策略组或内置出站", "不支持链式出站 detour", "不支持启用 multiplex 的出站", "出站未启用 TCP", "仅支持 SOCKS5",
 		"不兼容的 TLS 或证书配置", "不兼容的传输方式", "出站格式无效或超过 16 KiB", sbInvalid, sbUnsupported:
 		return s
@@ -95,10 +96,20 @@ func (a *app) support() section {
 	}
 	mode := map[string]string{"": "旧版", "community": "社区规则", "global": "全域名代理", "outside": "国内域名直连"}[s.Policy.Mode]
 	auto := map[string]string{"": "关闭", "fallback": "故障切换", "fastest": "延迟优选"}[s.Plan.Auto]
-	backup := h != nil && h.Selected == s.Plan.Backup
+	if s.Plan.isPool() {
+		poolKind := map[string]string{"picks": "手动勾选", "favorites": "跟随收藏", "source": "指定订阅"}[s.Plan.Pool.Mode]
+		auto = "多节点延迟优选（" + poolKind + "）"
+	}
+	backup := h != nil && !s.Plan.isPool() && h.Selected == s.Plan.Backup
 	choice := "主节点"
 	if s.Policy.Choice == "" {
 		choice = "未选择"
+	} else if s.Plan.isPool() {
+		if h != nil && h.Selected != s.primary() {
+			choice = "候选池节点"
+		} else {
+			choice = "启动节点"
+		}
 	} else if backup {
 		choice = "备用节点"
 	}
@@ -113,10 +124,28 @@ func (a *app) support() section {
 		"默认出口":             choice,
 		"Telegram IP 代理开关": !s.Policy.DirectTelegram,
 	}
+	if s.Plan.isPool() {
+		poolInfo := section{
+			"候选数": len(s.poolCandidates(s.Plan)),
+		}
+		if h != nil {
+			poolInfo["已测数"] = h.PoolTested
+			poolInfo["近期可用数"] = h.PoolAlive
+			poolInfo["冷却中数"] = h.PoolCooling
+			poolInfo["状态"] = h.PoolState
+			poolInfo["等待回收旧出口数"] = h.RetiredExits
+			if h.LastSwitchReason != "" {
+				poolInfo["上次切换原因"] = h.LastSwitchReason
+			}
+		}
+		policy["自动优选"] = poolInfo
+	}
 	sources := section{}
 	var summary []string
 	target := s.primary()
-	if backup {
+	if s.Plan.isPool() && h != nil && h.Selected != (pick{}) {
+		target = h.Selected
+	} else if backup {
 		target = s.Plan.Backup
 	}
 	if n := s.lookup(target); n != nil {
@@ -146,11 +175,19 @@ func (a *app) support() section {
 	if m["PoolFull"].(int64) > 0 {
 		summary = append(summary, "启动后曾有 Fake-IP 映射分配失败。")
 	}
+	anyInsecure := false
 	for i, src := range s.all() {
 		id := "来源 " + strconv.Itoa(i+1)
 		kinds, notes := map[string]int{}, map[string]int{}
+		hopping, names := 0, 0
 		for _, n := range src.Catalog.Items {
 			kinds[protocolName(n)]++
+			if n["ports"] != nil {
+				hopping++
+			}
+			if n["name-cert-verify"] != nil || src.Pins[sbString(n["name"])].CertName != "" {
+				names++
+			}
 		}
 		for key, n := range src.Catalog.Notes {
 			if n > 0 {
@@ -160,21 +197,30 @@ func (a *app) support() section {
 		if failed[src.ID] {
 			summary = append(summary, id+" 定时更新失败，保留原配置。")
 		}
+		if src.AllowInsecure {
+			anyInsecure = true
+		}
 		item := section{
-			"在线":      src.URL != "",
-			"经出口更新":   src.Options.Via,
-			"更新间隔小时":  src.Interval,
-			"更新失败":    failed[src.ID],
-			"节点数":     len(src.Catalog.Items),
-			"协议":      kinds,
-			"跳过数":     src.Catalog.Skipped,
-			"导入提示":    notes,
-			"手动证书绑定数": len(src.Pins),
+			"在线":         src.URL != "",
+			"经出口更新":      src.Options.Via,
+			"更新间隔小时":     src.Interval,
+			"更新失败":       failed[src.ID],
+			"节点数":        len(src.Catalog.Items),
+			"协议":         kinds,
+			"跳过数":        src.Catalog.Skipped,
+			"导入提示":       notes,
+			"手动证书绑定数":    len(src.Pins),
+			"指定证书校验名称数":  names,
+			"端口跳跃节点数":    hopping,
+			"允许跳过节点证书校验": src.AllowInsecure,
 		}
 		if src.Updated > 0 {
 			item["上次更新"] = time.Unix(src.Updated, 0).UTC().Format(time.RFC3339)
 		}
 		sources[id] = item
+	}
+	if anyInsecure {
+		summary = append(summary, "有来源已在本机开启跳过节点证书校验，仅影响该来源未绑定证书的节点，不用于订阅与测速站。")
 	}
 	policy["来源数"] = len(sources)
 	check := section{"状态": "暂无当前配置的检测结果"}

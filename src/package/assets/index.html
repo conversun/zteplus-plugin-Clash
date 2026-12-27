@@ -56,6 +56,7 @@
     <main hidden>
       <section id="home" class="stack">
         <div id="alerts" class="hint amber" hidden></div>
+        <div id="riskAlert" role="alert" class="hint amber" hidden></div>
         <div id="welcome" class="card row between wrap" hidden>
           <div>
             <h2>添加第一个节点来源</h2>
@@ -96,6 +97,18 @@
               </button>
             </div>
             <div id="exit"></div>
+            <div id="poolSummary" class="inset stack" hidden>
+              <div class="row between wrap">
+                <b id="poolStateLabel"></b>
+                <span class="badge muted" id="poolCounts"></span>
+              </div>
+              <small id="poolSwitchNote"></small>
+              <div class="row wrap">
+                <button class="btn" id="poolScanNow" type="button">立即检测</button>
+                <button class="btn" id="poolRankBtn" type="button">查看排名</button>
+                <button class="btn ghost" id="poolStopBtn" type="button" hidden>停止本轮检测</button>
+              </div>
+            </div>
             <div class="row between testline">
               <span id="latency" class="muted">尚未测试</span
               ><button
@@ -115,6 +128,18 @@
             <div id="usage"></div>
           </article>
         </div>
+        <article class="card stack" id="poolRankPanel" hidden>
+          <div class="row between wrap">
+            <h2 data-icon="signal">延迟优选排名</h2>
+            <div class="row wrap">
+              <button class="btn" id="poolFullScan" type="button">全量检测</button>
+              <button class="btn" id="poolRankRefresh" type="button">刷新</button>
+              <button class="btn ghost" id="poolRankClose" type="button">关闭</button>
+            </div>
+          </div>
+          <small id="poolRankMeta"></small>
+          <div id="poolRankList" class="stack"></div>
+        </article>
         <article class="card stack" id="manualPanel">
           <div class="row between wrap">
             <h2 data-icon="node">应用手动代理</h2>
@@ -127,6 +152,7 @@
               <b id="manualAddr"></b>
               <small id="manualUser"></small>
               <small id="manualTarget"></small>
+              <small id="manualRisk" class="amber" hidden></small>
             </div>
           </div>
           <div id="manualSecret" class="inset stack" hidden>
@@ -275,9 +301,12 @@
           <button class="btn" id="next">下一页</button>
         </div>
         <article class="card stack" id="pinPanel" hidden>
-          <h2>绑定节点证书</h2>
+          <h2>节点证书设置</h2>
           <b id="pinName"></b>
           <small id="pinMode"></small>
+          <label id="certNameRow">证书校验名称<input id="certName" type="text" maxlength="253" autocomplete="off" spellcheck="false" placeholder="服务商确认的域名，例如 node.example.com" />
+            <small>仅当服务商确认校验名称与 SNI 不同时填写。保留连接时的 SNI，仍检查证书链、名称和有效期。名称和指纹只能选填一项，保存会替换该节点上次的手动设置。</small>
+          </label>
           <small>仅填经独立可信渠道核实的 SHA-256 证书指纹。叶证书匹配时会取代常规 CA、域名和有效期检查。请勿填写浏览器指纹。换证后需重新核对。清除手动绑定将恢复来源设置。</small>
           <label>证书 SHA-256<input id="pinValue" type="text" maxlength="95" autocomplete="off" spellcheck="false" placeholder="64 位十六进制，可用冒号分隔" /></label>
           <div class="row wrap">
@@ -365,11 +394,52 @@
                 <option value="fastest">延迟优选</option>
               </select></label
             >
-            <label>备用节点<select id="backup"></select></label>
+            <label id="backupRow">备用节点<select id="backup"></select></label>
+            <label id="poolScopeRow" hidden
+              >优选范围<select id="poolScope">
+                <option value="two">主备两节点（原模式）</option>
+                <option value="picks">多节点 · 手动勾选</option>
+                <option value="favorites">多节点 · 跟随收藏</option>
+                <option value="source">多节点 · 指定订阅</option>
+              </select></label
+            >
+          </div>
+          <div id="poolConfig" class="inset stack" hidden>
+            <div id="poolPicksBox" class="stack" hidden>
+              <div class="row between wrap">
+                <small>支持跨来源勾选，建议先选 3～16 个主力节点。</small>
+                <span class="badge blue" id="poolPicksCount"></span>
+              </div>
+              <input id="poolPickSearch" type="search" placeholder="筛选节点名称或来源" autocomplete="off" />
+              <div id="poolPickList" class="poolList"></div>
+            </div>
+            <div id="poolFavBox" class="stack" hidden>
+              <small>跟随节点页的收藏列表；收藏和取消收藏都会实时改变候选范围。移除最后一个候选前，需先切回固定出口或补选节点。</small>
+            </div>
+            <div id="poolSourceBox" class="stack" hidden>
+              <label>订阅来源<select id="poolSource"></select></label>
+              <div class="pair">
+                <label>包含词（可选，任一匹配，空为全部）<input id="poolInclude" type="text" maxlength="512" autocomplete="off" placeholder="例如：香港 日本 新加坡" /></label>
+                <label>排除词（可选，优先排除）<input id="poolExclude" type="text" maxlength="512" autocomplete="off" placeholder="例如：剩余 流量 到期 官网 公告 倍率" /></label>
+              </div>
+              <div class="row wrap">
+                <button class="btn" id="poolFillExclude" type="button">填入常见排除示例</button>
+                <small>按字面匹配、忽略大小写；名称仅供推测，不能保证识别资费。</small>
+              </div>
+            </div>
+            <details id="poolPreviewBox">
+              <summary id="poolPreviewSummary">候选预览</summary>
+              <div class="stack">
+                <small id="poolPreviewIncluded"></small>
+                <small id="poolPreviewExcluded"></small>
+              </div>
+            </details>
+            <label>池内启动节点<select id="poolStart"></select></label>
+            <small>初次启用至少包含 2 个候选节点。若原默认节点不在池内，请在此明确指定一个启动节点。会定期消耗订阅流量，延迟最低不代表下载最快。</small>
           </div>
           <label>自动检测间隔<select id="minutes"><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="15">15 分钟</option></select></label>
-          <small
-            >启用自动选择并开启任一代理方式后，立即及按选定间隔通过主、备节点各访问一次
+          <small id="autoHelp"
+            >启用自动选择并开启任一代理方式后，立即及按选定间隔通过候选节点访问
             www.gstatic.com。故障切换优先主节点，延迟优选在快 50 ms
             及以上时切换。仅影响默认出口的新连接。</small
           >
@@ -585,7 +655,7 @@
       </section>
     </main>
     <footer class="row between">
-      <small>岚路 v0.3.3</small><small>Mihomo　·　DNS + TCP</small>
+      <small>岚路 v0.3.4</small><small>Mihomo　·　DNS + TCP</small>
     </footer>
   </body>
 </html>

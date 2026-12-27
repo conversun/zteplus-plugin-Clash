@@ -5,8 +5,10 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -22,6 +24,7 @@ type plan struct {
 	Minutes    int
 	Backup     pick
 	ManualExit pick
+	Pool       *autoPool `json:",omitempty"`
 }
 type category struct{ ID, Title, Domains string }
 
@@ -60,7 +63,7 @@ func (p plan) targets() map[pick]bool {
 	if p.ManualExit != (pick{}) {
 		out[p.ManualExit] = true
 	}
-	if p.Auto != "" {
+	if p.Auto != "" && !p.isPool() {
 		out[p.Backup] = true
 	}
 	return out
@@ -100,11 +103,54 @@ func (s settings) validatePlan() error {
 		return errors.New("请选择有效的检测间隔")
 	}
 	if p.Auto != "" {
-		if (p.Auto != "fallback" && p.Auto != "fastest") || s.Policy.Choice == "" || s.primary() == p.Backup {
+		if p.isPool() {
+			if p.Backup != (pick{}) {
+				return errors.New("多节点延迟优选模式无需设置单个备用节点")
+			}
+			if s.Policy.Choice == "" {
+				return errors.New("请先选定候选池内的启动节点")
+			}
+			if len(p.Pool.Include) > poolKeywordMaxBytes || len(p.Pool.Exclude) > poolKeywordMaxBytes ||
+				strings.ContainsRune(p.Pool.Include, 0) || strings.ContainsRune(p.Pool.Exclude, 0) {
+				return errors.New("筛选关键词过长或包含无效字符")
+			}
+			switch p.Pool.Mode {
+			case "picks":
+				for _, v := range p.Pool.Picks {
+					if s.lookup(v) == nil {
+						return errors.New("策略引用的节点将不可用，请先调整应用、设备、手动代理或优选池设置")
+					}
+				}
+			case "favorites":
+			case "source":
+				if p.Pool.Source == "" {
+					return errors.New("请选择要用于延迟优选的订阅来源")
+				}
+				if _, ok := s.find(p.Pool.Source); !ok {
+					return errors.New("策略引用的来源已不存在，请先调整优选池设置")
+				}
+			default:
+				return errors.New("不支持的延迟优选候选范围")
+			}
+			cands := s.poolCandidates(p)
+			if len(cands) == 0 {
+				return errors.New("自动优选候选池为空，请调整筛选条件或选择节点")
+			}
+			if !slices.Contains(cands, s.primary()) {
+				return errors.New("启动节点必须在延迟优选候选池内")
+			}
+		} else if p.Pool != nil {
+			return errors.New("只有延迟优选模式支持多节点候选池")
+		} else if (p.Auto != "fallback" && p.Auto != "fastest") || s.Policy.Choice == "" || s.primary() == p.Backup {
 			return errors.New("请为自动选择配置不同的主节点和备用节点")
 		}
-	} else if p.Backup != (pick{}) {
-		return errors.New("关闭自动选择后请清空备用节点")
+	} else {
+		if p.Backup != (pick{}) {
+			return errors.New("关闭自动选择后请清空备用节点")
+		}
+		if p.Pool != nil {
+			return errors.New("关闭自动选择后请清空候选池")
+		}
 	}
 	targets := p.targets()
 	if s.lookup(s.primary()) != nil {
@@ -205,14 +251,33 @@ type health struct {
 	Selected                     pick
 	Checked, PrimaryMS, BackupMS int64
 	Reason                       string
+	PoolMode                     string `json:",omitempty"`
+	PoolTotal                    int    `json:",omitempty"`
+	PoolTested                   int    `json:",omitempty"`
+	PoolAlive                    int    `json:",omitempty"`
+	PoolCooling                  int    `json:",omitempty"`
+	PoolState                    string `json:",omitempty"`
+	Probing                      bool   `json:",omitempty"`
+	InitialDone                  bool   `json:",omitempty"`
+	LastSwitchAt                 int64  `json:",omitempty"`
+	LastSwitchReason             string `json:",omitempty"`
+	RetiredExits                 int    `json:",omitempty"`
 }
 type engine struct {
-	primary  pick
-	plan     plan
-	matcher  matcher
-	adapters map[pick]C.ProxyAdapter
-	status   atomic.Pointer[health]
-	stop     context.CancelFunc
+	primary     pick
+	plan        plan
+	matcher     matcher
+	adapters    map[pick]C.ProxyAdapter
+	status      atomic.Pointer[health]
+	stop        context.CancelFunc
+	slotMu      sync.Mutex
+	activeExit  *exitRef
+	retired     []*exitRef
+	defaultBusy int64
+	lastUse     int64
+	wakeCh      chan struct{}
+	clock       func() time.Time
+	pool        *poolRunner
 }
 
 func (e *engine) close() {
@@ -222,6 +287,7 @@ func (e *engine) close() {
 	if e.stop != nil {
 		e.stop()
 	}
+	e.closeDynamic()
 	for _, proxy := range e.adapters {
 		_ = proxy.Close()
 	}
@@ -258,7 +324,15 @@ func (a *app) build(s settings) (*live, error) {
 	if (s.Policy.Enabled || s.Manual.Enabled) && s.Policy.Choice == "" {
 		return nil, errors.New("请先导入并选择节点")
 	}
-	e := &engine{primary: s.primary(), plan: s.Plan, matcher: m, adapters: make(map[pick]C.ProxyAdapter)}
+	e := &engine{
+		primary:  s.primary(),
+		plan:     s.Plan,
+		matcher:  m,
+		adapters: make(map[pick]C.ProxyAdapter),
+		wakeCh:   make(chan struct{}, 1),
+		clock:    a.now,
+		lastUse:  a.now().UnixNano(),
+	}
 	e.status.Store(&health{Selected: e.primary, Reason: "使用主节点"})
 	next.engine = e
 	targets := s.Plan.targets()
@@ -275,7 +349,7 @@ func (a *app) build(s settings) (*live, error) {
 		if src, ok := s.find(v.Source); ok {
 			d.family = src.Options.Family
 		}
-		proxy, err := makeProxy(n, d)
+		proxy, err := a.buildPoolAdapter(n, d)
 		if err != nil {
 			e.close()
 			return nil, err
@@ -285,6 +359,14 @@ func (a *app) build(s settings) (*live, error) {
 		} else {
 			_ = proxy.Close()
 		}
+	}
+	if s.Plan.isPool() && (s.Policy.Enabled || s.Manual.Enabled) {
+		if p := e.adapters[e.primary]; p != nil {
+			e.activeExit = &exitRef{pick: e.primary, proxy: p, owned: false}
+		}
+		e.pool = newPoolRunner(a, e, s)
+		h := e.pool.buildHealthLocked(e.primary)
+		e.status.Store(&h)
 	}
 	if s.Policy.Enabled {
 		next.proxy = e.adapters[e.primary]
@@ -315,34 +397,53 @@ func (s settings) probeContext(ctx context.Context, p pick) context.Context {
 	return context.WithValue(ctx, probeFamily{}, src.Options.Family)
 }
 func (a *app) watch(ctx context.Context, e *engine, s settings) {
+	if e.plan.isPool() && e.pool != nil {
+		e.pool.run(ctx)
+		return
+	}
 	interval := e.plan.Minutes
 	if interval == 0 {
 		interval = 3
 	}
-	// Probe copies use their own adapters. Never publish a result after cancellation.
-	measure := func(p pick) int64 {
-		r, err := a.monitorProbe(s.probeContext(ctx, p), s.lookup(p))
+	// Probe copies use their own adapters and share the global probe gate.
+	// Never publish a result after cancellation or preemption.
+	measure := func(p pick) (int64, bool) {
+		probeCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		release, err := a.probeGate.acquire(probeCtx, false, cancel)
 		if err != nil {
-			return -1
+			return -1, true
 		}
-		return r["Millis"]
+		defer release()
+		r, err := a.monitorProbe(s.probeContext(probeCtx, p), s.lookup(p))
+		if err != nil {
+			if ctx.Err() != nil || probeCtx.Err() != nil || errors.Is(err, context.Canceled) {
+				return -1, true
+			}
+			return -1, false
+		}
+		return r["Millis"], false
 	}
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		x := measure(e.primary)
+		x, canceled := measure(e.primary)
 		if ctx.Err() != nil {
 			return
 		}
-		y := measure(e.plan.Backup)
-		if ctx.Err() != nil {
-			return
+		if !canceled {
+			y, canceled2 := measure(e.plan.Backup)
+			if ctx.Err() != nil {
+				return
+			}
+			if !canceled2 {
+				old := e.status.Load().Selected
+				next := decide(e.plan.Auto, e.primary, e.plan.Backup, old, x, y)
+				e.status.Store(&next)
+				a.events.switched(old, next, e.plan.Backup)
+			}
 		}
-		old := e.status.Load().Selected
-		next := decide(e.plan.Auto, e.primary, e.plan.Backup, old, x, y)
-		e.status.Store(&next)
-		a.events.switched(old, next, e.plan.Backup)
 		select {
 		case <-ctx.Done():
 			return
@@ -358,20 +459,36 @@ func (a *app) health() *health {
 	return st.engine.status.Load()
 }
 func (a *app) connect(ctx context.Context, s *live, client, host string, port uint16) (net.Conn, string, string, bool, error) {
+	c, node, via, direct, release, err := a.connectManaged(ctx, s, client, host, port)
+	release()
+	return c, node, via, direct, err
+}
+
+func (a *app) connectManaged(ctx context.Context, s *live, client, host string, port uint16) (net.Conn, string, string, bool, func(), error) {
 	proxy := s.proxy
 	route := "默认出口"
+	release := func() {}
 	if e := s.engine; e != nil {
 		dst, kind := a.deviceRoute(e.plan, client, e.matcher.group(host), e.status.Load().Selected)
 		route = kind
 		if dst == (pick{}) {
 			c, err := a.dial.DialContext(ctx, "tcp4", net.JoinHostPort(host, strconv.Itoa(int(port))))
-			return c, "直连", route, true, err
+			return c, "直连", route, true, release, err
 		}
-		proxy = e.adapters[dst]
+		if kind == "默认出口" {
+			_, proxy, release = e.acquireDefault()
+		} else {
+			proxy = e.adapters[dst]
+		}
 	}
 	if proxy == nil {
-		return nil, "", route, false, errors.New("出口不可用")
+		release()
+		return nil, "", route, false, func() {}, errors.New("出口不可用")
 	}
 	c, err := proxy.DialContext(ctx, &C.Metadata{Host: host, DstPort: port, NetWork: C.TCP, Type: C.REDIR})
-	return c, proxy.Name(), route, false, err
+	if err != nil {
+		release()
+		return nil, "", route, false, func() {}, err
+	}
+	return c, proxy.Name(), route, false, release, nil
 }

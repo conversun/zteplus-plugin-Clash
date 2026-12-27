@@ -108,20 +108,43 @@ const child = spawn(exe, [], {
       buffer: Buffer.from(JSON.stringify({outbounds:[
         {type:"selector",tag:"auto",outbounds:["JSON example"]},
         {type:"socks",tag:"JSON example",server:"example.org",server_port:1080},
+        {type:"hysteria2",tag:"Hop",server:"example.org",server_ports:["5000:6000"],hop_interval:"2s",hop_interval_max:"",password:"demo",tls:{enabled:true}},
+        {type:"hysteria2",tag:"Fixed",server:"example.org",server_port:443,server_ports:[],hop_interval:"",password:"demo",tls:{enabled:true}},
       ]})),
     });
     await page.waitForFunction(() => document.querySelector("#yaml").value.includes("JSON example"));
     await click("#preview");
     await page.waitForSelector("#commit");
     assert.equal(await page.inputValue("#choice"), "JSON example");
+    assert.match(await page.textContent("#choice"), /Hop · HYSTERIA2 · 端口跳跃/);
+    const fixed = await page.textContent('#choice option[value="Fixed"]');
+    assert.match(fixed, /Fixed · HYSTERIA2/);
+    assert.doesNotMatch(fixed, /端口跳跃/);
+    const adjusted = /已将不足 5 秒的跳跃间隔调至 5 秒 1 个/;
+    assert.match(await page.textContent("#candidate"), adjusted);
     assert.match(await page.textContent("#candidate"), /sing-box JSON/);
     assert.match(await page.textContent("#candidate"), /跳过 1 个/);
     await click("#commit");
     await tab("sources");
     assert.match(await page.textContent("#library"), /sing-box JSON/);
+    assert.match(await page.textContent("#library"), adjusted);
     await click("#library article:first-child [data-action=remove]");
     await click("[data-action=confirm]");
     console.log("sing-box JSON file, skipped group, preview, save and removal OK");
+    await click("header [data-add]");
+    await click("[data-kind=yaml]");
+    await page.fill("#yaml", "proxies: [{name: Hop, type: hysteria2, server: example.org, ports: 5000-6000, password: demo, fingerprint: '" + "AB".repeat(32) + "'}]");
+    await click("#preview");
+    await click("#commit");
+    await tab("nodes");
+    assert.match(await page.textContent("#list"), /端口跳跃/);
+    await click("[data-pin]");
+    assert.equal(await page.isVisible("#certName"), false);
+    assert.equal(await page.isVisible("#pinValue"), true);
+    await tab("sources");
+    await click("#library article:first-child [data-action=remove]");
+    await click("[data-action=confirm]");
+    console.log("Hysteria2 port hopping and source fingerprint OK");
     await click("header [data-add]");
     await click("[data-kind=yaml]");
     await page.fill("#yaml", "vless://00000000-0000-4000-8000-000000000001@example.com:443?security=tls&type=xhttp&mode=stream-up&path=%2Flocal#Transport");
@@ -130,9 +153,28 @@ const child = spawn(exe, [], {
     assert.match(await page.textContent("#choice"), /VLESS \+ XHTTP/);
     await click("#commit");
     await tab("nodes");
+    for (const [error, hint] of [
+      ["经节点访问 www.gstatic.com · TLS 证书与域名不匹配", false],
+      ["连接节点 · TLS 证书链不受信任", false],
+      ["连接节点 · TLS 证书与域名不匹配", true],
+    ]) {
+      await page.route(origin + "/probe", r => r.fulfill({status: 400, json: {error}}), {times: 1});
+      await click("#list [data-test]");
+      const message = await page.textContent("#list .probeError");
+      assert(message.includes(error));
+      assert.equal(message.includes("证书设置"), hint);
+    }
     await click("[data-pin]");
     await page.setViewportSize({ width: 320, height: 812 });
     await fit("certificate editor");
+    await page.fill("#certName", "test.example.com");
+    await click("#pinSave");
+    assert.match(await page.textContent("#list"), /手动指定证书校验名称/);
+    assert.equal(await page.locator("#list .probeError").count(), 0);
+    await click("[data-pin]");
+    assert.equal(await page.inputValue("#certName"), "");
+    await click("#pinClear");
+    await click("[data-pin]");
     await page.setViewportSize({ width: 1010, height: 940 });
     await page.fill("#pinValue", "chrome");
     await click("#pinSave");
@@ -147,9 +189,50 @@ const child = spawn(exe, [], {
     await click("#pinClear");
     assert.match(await page.textContent("#list"), /系统信任库/);
     await tab("sources");
+    await click("#library article:first-child [data-action=edit]");
+    assert.equal(await page.isChecked("#allowInsecure"), false);
+    await page.check("#allowInsecure");
+    await click("[data-action=apply]");
+    assert.equal(await page.isVisible("#insecureConfirm"), true);
+    await click("[data-action=cancelInsecure]");
+    assert.equal(await page.isVisible("#insecureConfirm"), false);
+    assert.equal(await page.isChecked("#allowInsecure"), false);
+    await page.check("#allowInsecure");
+    await click("[data-action=apply]");
+    await click("[data-action=applyInsecure]");
+    assert.match(await page.textContent("#library"), /未校验节点证书/);
+    await tab("nodes");
+    assert.match(await page.textContent("#list"), /未校验节点证书/);
+    await tab("home");
+    assert.equal(await page.isVisible("#riskAlert"), true);
+    assert.match(await page.textContent("#riskAlert"), /1 个来源已开启跳过节点证书校验.*未启用出口配置另已选：默认出口/);
+    assert.doesNotMatch(await page.textContent("#riskAlert"), /example\.com|00000000/);
+    // Verify cancelling a preview posts /cancel with its ticket.
+    let cancelledTicket = "";
+    await page.route(origin + "/cancel", async (r) => {
+      cancelledTicket = r.request().postDataJSON().Ticket || "";
+      return r.continue();
+    }, { times: 1 });
+    await click("header [data-add]");
+    await click("[data-kind=yaml]");
+    await page.fill("#title", "待取消来源");
+    await page.fill("#yaml", "proxies:\n  - {name: Cancel-Node, type: socks5, server: node.example.org, port: 1080}");
+    await click("#preview");
+    await click("#cancel");
+    await page.waitForFunction(() => document.getElementById("importer").hidden);
+    assert.ok(cancelledTicket.length > 0, "expected /cancel request with ticket");
+    await tab("sources");
+    await click("#library article:first-child [data-action=edit]");
+    assert.equal(await page.isChecked("#allowInsecure"), true);
+    await page.uncheck("#allowInsecure");
+    await click("[data-action=apply]");
+    assert.doesNotMatch(await page.textContent("#library"), /未校验节点证书/);
+    await tab("home");
+    assert.equal(await page.isVisible("#riskAlert"), false);
+    await tab("sources");
     await click("#library article:first-child [data-action=remove]");
     await click("[data-action=confirm]");
-    console.log("VLESS + XHTTP preview, save and removal OK");
+    console.log("VLESS + XHTTP preview, save, risk banner, cancel ticket and removal OK");
     await add("主力");
     await tab("home");
     assert.equal(await page.isVisible("#manualSecret"), false);
@@ -435,9 +518,237 @@ const child = spawn(exe, [], {
     assert.equal(await page.inputValue("#editOptions .family"), "prefer6");
     await fit("edit options");
     await click("[data-action=cancel]");
+    // Verify same-page title-only rename preserves probe cache, cross-tab Options.Family
+    // and CertName A->B changes invalidate stale cached probe latency, and multi-exit
+    // overview risk disclosure shows active and inactive exits on separate lines.
+    await page.route(origin + "/probe", r => r.fulfill({ json: { ConnectMillis: 18, Millis: 88, IPVersion: 4 } }), { times: 2 });
+    await tab("home");
+    await click("#testCurrent");
+    assert.equal(await page.textContent("#latency"), "88 ms · IPv4");
+    await tab("sources");
+    await click("#library article:first-child [data-action=edit]");
+    const oldTitle = await page.inputValue("#rename");
+    await page.fill("#rename", oldTitle + "改名");
+    await click("[data-action=apply]");
+    await tab("home");
+    assert.equal(await page.textContent("#usage b"), oldTitle + "改名");
+    assert.equal(await page.textContent("#latency"), "88 ms · IPv4");
+    await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      const cur = st.Sources.find(s => s.ID === st.Current);
+      await window.ZTEPlusSDK.api("edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: cur.ID, Title: cur.Title, Options: { ...cur.Options, Family: "6" }, Interval: cur.Interval }),
+      });
+    });
+    await page.waitForFunction(() => document.getElementById("latency").textContent === "尚未测试");
+    // Cross-tab manual CertName A -> B must also invalidate cached latency on TLS/QUIC node.
+    await page.evaluate(async () => {
+      let st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      await window.ZTEPlusSDK.api("pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Policy: { Choice: sec.Nodes[0].Name }, CertName: "alpha.example.com" }),
+      });
+    });
+    await tab("nodes");
+    await page.selectOption("#familyFilter", "");
+    await page.locator("#list article").filter({ hasText: "Demo-v6" }).locator("[data-test]").click();
+    await page.locator("#list article").filter({ hasText: "Demo-v6" }).getByText("88 ms · IPv4").waitFor();
+    await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      await window.ZTEPlusSDK.api("pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Policy: { Choice: sec.Nodes[0].Name }, CertName: "beta.example.com" }),
+      });
+    });
+    await page.locator("#list article").filter({ hasText: "Demo-v6" }).getByText("尚未测试").waitFor();
+    await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      await window.ZTEPlusSDK.api("pin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Policy: { Choice: sec.Nodes[0].Name }, ClearPin: true }),
+      });
+    });
+    await tab("home");
+    // Multi-exit risk disclosure: unused vs mixed (Policy enabled + Manual disabled with fixed exit).
+    await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      await window.ZTEPlusSDK.api("edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Title: sec.Title, Options: sec.Options, Interval: sec.Interval, AllowInsecure: true }),
+      });
+    });
+    await page.waitForSelector("#riskAlert:not([hidden])");
+    assert.match(await page.textContent("#riskAlert"), /当前使用中的出口均未命中该配置/);
+    await page.evaluate(async () => {
+      let st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      const target = { Source: sec.ID, Name: sec.Nodes[0].Name };
+      await window.ZTEPlusSDK.api("plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({
+          Serial: st.Serial,
+          Plan: { ...st.Plan, Groups: { ...st.Plan.Groups, media: target }, Devices: { "192.168.50.88": target }, ManualExit: target },
+        }),
+      });
+      st = await window.ZTEPlusSDK.api("status");
+      await window.ZTEPlusSDK.api("save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Policy: { ...st.Policy, Enabled: true } }),
+      });
+    });
+    await page.waitForFunction(() => document.querySelectorAll("#riskAlert div").length === 3);
+    const riskLines = await page.locator("#riskAlert div").allTextContents();
+    assert.match(riskLines[0], /1 个来源已开启跳过节点证书校验/);
+    assert.match(riskLines[1], /当前已启用出口配置命中：1 个策略组、1 台指定设备/);
+    assert.match(riskLines[2], /未启用出口配置另已选：手动固定出口/);
+    assert.equal(await page.isVisible("#manualRisk"), true);
+    assert.match(await page.textContent("#routeStrip"), /未校验证书/);
+    assert.match(await page.textContent("#summary"), /1 台设备出口未校验证书/);
+    // Restore state before synthetic demo.
+    await page.evaluate(async () => {
+      await window.ZTEPlusSDK.api("pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({}),
+      });
+      let st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID !== st.Current);
+      await window.ZTEPlusSDK.api("edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Title: sec.Title, Options: sec.Options, Interval: sec.Interval, AllowInsecure: false }),
+      });
+      st = await window.ZTEPlusSDK.api("status");
+      await window.ZTEPlusSDK.api("plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Plan: { Auto: "", Minutes: 3, Groups: {}, Devices: {} } }),
+      });
+      st = await window.ZTEPlusSDK.api("status");
+      const orig = st.Sources.find(s => s.Nodes.some(n => n.Name === "Demo 02"));
+      if (orig) {
+        await window.ZTEPlusSDK.api("select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+          body: JSON.stringify({ Serial: st.Serial, Source: orig.ID, Policy: { Choice: "Demo 02" } }),
+        });
+      }
+    });
+    await page.waitForSelector("#riskAlert", { state: "hidden" });
+    // Multi-node latency auto-selection UI: picks mode (cross-source checkboxes + search + uncheck + save + reload)
+    // AND source mode + include/exclude preview + overview summary + ranking panel + risk disclosure.
+    await tab("strategy");
+    await page.selectOption("#autoMode", "fastest");
+    assert.equal(await page.isVisible("#poolScopeRow"), true);
+    await page.selectOption("#poolScope", "picks");
+    assert.equal(await page.isVisible("#poolPicksBox"), true);
+    const pickBoxes = page.locator("#poolPickList input[type=checkbox]");
+    assert.ok((await pickBoxes.count()) >= 3);
+    await pickBoxes.nth(0).check();
+    await pickBoxes.nth(1).check();
+    await pickBoxes.nth(2).check();
+    await pickBoxes.nth(2).uncheck();
+    assert.equal(await page.textContent("#poolPicksCount"), "已选 2 个");
+    assert.match(await page.textContent("#poolPreviewSummary"), /入选 2 个/);
+    assert.equal(await page.locator("#poolStart option").count(), 2);
+    await click("#savePlan");
     await page.reload();
     await ready();
-    console.log("Rule file, MAC, new mode, Base64 QUIC and IPv6 filter OK");
+    await tab("strategy");
+    assert.equal(await page.inputValue("#poolScope"), "picks");
+    assert.equal(await page.textContent("#poolPicksCount"), "已选 2 个");
+    assert.match(await page.textContent("#poolPreviewSummary"), /入选 2 个/);
+    await page.selectOption("#poolScope", "source");
+    assert.equal(await page.isVisible("#poolConfig"), true);
+    const secID = await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      return st.Sources.find(s => s.ID !== st.Current).ID;
+    });
+    await page.selectOption("#poolSource", secID);
+    await click("#poolFillExclude");
+    assert.match(await page.inputValue("#poolExclude"), /流量/);
+    assert.match(await page.textContent("#poolPreviewSummary"), /入选 2 个/);
+    await fit("multi-node pool strategy");
+    await click("#savePlan");
+    await page.reload();
+    await ready();
+    await tab("home");
+    assert.equal(await page.isVisible("#poolSummary"), true);
+    assert.match(await page.textContent("#poolStateLabel"), /全屋分流已暂停/);
+    assert.match(await page.textContent("#poolCounts"), /候选 2/);
+    await page.evaluate(async () => {
+      const st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.ID === st.Plan.Pool.Source);
+      await window.ZTEPlusSDK.api("edit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Title: sec.Title, Options: sec.Options, Interval: sec.Interval, AllowInsecure: true }),
+      });
+    });
+    await page.waitForSelector("#riskAlert:not([hidden])");
+    assert.match(await page.textContent("#riskAlert"), /延迟优选候选范围包含 2 个未校验节点证书的候选/);
+    await page.evaluate(async () => {
+      let st = await window.ZTEPlusSDK.api("status");
+      await window.ZTEPlusSDK.api("save", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Policy: { ...st.Policy, Enabled: true } }),
+      });
+    });
+    await page.waitForSelector("#mode.green");
+    await click("#poolRankBtn");
+    await page.waitForSelector("#poolRankPanel:not([hidden])");
+    assert.equal(await page.locator("#poolRankList .poolRow").count(), 2);
+    await fit("multi-node pool ranking");
+    await click("#poolRankClose");
+    // Restore paused + manual mode + AllowInsecure=false before synthetic demo.
+    await page.evaluate(async () => {
+      await window.ZTEPlusSDK.api("pause", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({}),
+      });
+      let st = await window.ZTEPlusSDK.api("status");
+      const sec = st.Sources.find(s => s.AllowInsecure);
+      if (sec) {
+        await window.ZTEPlusSDK.api("edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+          body: JSON.stringify({ Serial: st.Serial, Source: sec.ID, Title: sec.Title, Options: sec.Options, Interval: sec.Interval, AllowInsecure: false }),
+        });
+      }
+      st = await window.ZTEPlusSDK.api("status");
+      await window.ZTEPlusSDK.api("plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+        body: JSON.stringify({ Serial: st.Serial, Plan: { Auto: "", Minutes: 3, Groups: {}, Devices: {} } }),
+      });
+      st = await window.ZTEPlusSDK.api("status");
+      const orig = st.Sources.find(s => s.Nodes.some(n => n.Name === "Demo 02"));
+      if (orig) {
+        await window.ZTEPlusSDK.api("select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-LanRoute": "1" },
+          body: JSON.stringify({ Serial: st.Serial, Source: orig.ID, Policy: { Choice: "Demo 02" } }),
+        });
+      }
+    });
+    await page.waitForSelector("#poolSummary", { state: "hidden" });
+    await page.reload();
+    await ready();
+    console.log("Rule file, MAC, new mode, Base64 QUIC, same/cross-tab cache invalidation, multi-exit risk banner & multi-node pool UI OK");
     // Synthetic demonstration, only mounted in the test browser.
     const locations = [
       "香港 · 中环 01",

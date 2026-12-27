@@ -386,10 +386,14 @@ func (a *app) handleManual(srv *manualServer, c net.Conn) {
 		return
 	}
 	dstPick := s.engine.plan.ManualExit
+	var proxy C.ProxyAdapter
+	releaseExit := func() {}
 	if dstPick == (pick{}) {
-		dstPick = s.engine.status.Load().Selected
+		_, proxy, releaseExit = s.engine.acquireDefault()
+	} else {
+		proxy = s.engine.adapters[dstPick]
 	}
-	proxy := s.engine.adapters[dstPick]
+	defer releaseExit()
 	if proxy == nil {
 		req.reject(c, 503)
 		return

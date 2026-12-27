@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,6 +28,11 @@ type echoTunnel struct{ C.Tunnel }
 
 func (echoTunnel) HandleTCPConn(c net.Conn, m *C.Metadata) {
 	defer c.Close()
+	if m.Host == "hop.example.org" {
+		c.SetDeadline(time.Now().Add(18 * time.Second))
+		io.CopyN(c, c, 12)
+		return
+	}
 	c.SetDeadline(time.Now().Add(5 * time.Second))
 	if m.Host == "echo.example.org" {
 		io.CopyN(c, c, 4)
@@ -64,6 +70,111 @@ func (p *failSecondDial) DialContext(ctx context.Context, m *C.Metadata) (C.Conn
 type localServer interface {
 	AddrList() []net.Addr
 	Close() error
+}
+
+// Emulate a server forwarding an entire UDP port range to one local listener.
+// Observe the destination selected by the real protocol, before the rewrite.
+type hopTransport struct {
+	localTransport
+	target *net.UDPAddr
+	last   *atomic.Int32
+}
+
+type hopPacket struct {
+	net.PacketConn
+	target *net.UDPAddr
+	last   *atomic.Int32
+}
+
+func (h hopTransport) ListenPacket(ctx context.Context, network, addr string, peer netip.AddrPort) (net.PacketConn, error) {
+	p, err := h.localTransport.ListenPacket(ctx, network, addr, peer)
+	if err != nil {
+		return nil, err
+	}
+	return &hopPacket{p, h.target, h.last}, nil
+}
+
+func (h *hopPacket) WriteTo(p []byte, addr net.Addr) (int, error) {
+	dst := addr.(*net.UDPAddr)
+	if !dst.IP.IsLoopback() || dst.Port < 10000 || dst.Port > 60000 {
+		return 0, errNoPublicIP
+	}
+	h.last.Store(int32(dst.Port))
+	return h.PacketConn.WriteTo(p, h.target)
+}
+
+func TestQUICHopStream(t *testing.T) {
+	srv := httptest.NewTLSServer(nil)
+	defer srv.Close()
+	pair := srv.TLS.Certificates[0]
+	key, err := x509.MarshalPKCS8PrivateKey(pair.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := hy.New(LC.Hysteria2Server{Listen: "127.0.0.1:0", Users: map[string]string{"user": "demo"},
+		Certificate: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: pair.Certificate[0]})),
+		PrivateKey:  string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}))}, &net.ListenConfig{}, echoTunnel{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ca.GetCertPool().AddCert(srv.Certificate())
+	defer ca.ResetCertificate()
+	cat, err := parseCatalog([]byte("proxies: [{name: hop, type: hysteria2, server: front.example.org, port: 443, ports: 10000-60000, hop-interval: 1, password: demo, name-cert-verify: example.com}]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cat.Items[0]["hop-interval"] != "5" || cat.Notes[hopIntervalNotice] != 1 {
+		t.Fatal("expected normalized hop interval before creating the QUIC adapter")
+	}
+	var last atomic.Int32
+	var sockets *packetSet
+	q, err := buildQUIC(cat.Items[0], serverDialer{}, func(d serverDialer) C.Dialer {
+		sockets = d.packets
+		return hopTransport{localTransport{d}, listener.AddrList()[0].(*net.UDPAddr), &last}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	create := q.makeClient
+	q.makeClient = func(string) (C.ProxyAdapter, error) { return create("127.0.0.1") }
+	q.resolve = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+	defer cancel()
+	c, err := q.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Type: C.REDIR, Host: "hop.example.org", DstPort: 443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	echo := func() {
+		if _, err := c.Write([]byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		if string(receive(t, c, 4)) != "ping" {
+			t.Fatal("echo failed")
+		}
+	}
+	echo()
+	first := last.Load()
+	// The timer can randomly choose the current port again.
+	for i := 0; i < 2 && first == last.Load(); i++ {
+		time.Sleep(5400 * time.Millisecond)
+		echo()
+	}
+	if first == 0 || first == last.Load() {
+		t.Fatal("port never changed")
+	}
+	c.Close()
+	q.Close()
+	sockets.mu.Lock()
+	defer sockets.mu.Unlock()
+	if !sockets.closed || len(sockets.live) != 0 {
+		t.Fatal("retained hopping socket")
+	}
 }
 
 func TestQUICLoopback(t *testing.T) {
@@ -121,6 +232,50 @@ func TestQUICLoopback(t *testing.T) {
 					t.Fatalf("QUIC pin valid=%t err=%v", valid, err)
 				}
 			}
+			// Verify QUIC respects explicit local skip-cert-verify only when no
+			// fingerprint or verify-name is set, and rejects untrusted certs otherwise.
+			ca.ResetCertificate()
+			for _, tc := range []struct {
+				name     string
+				skip     bool
+				fp       string
+				wantPass bool
+			}{
+				{"strict-untrusted", false, "", false},
+				{"allow-insecure", true, "", true},
+				{"pin-overrides-insecure", true, strings.Repeat("01", 32), false},
+			} {
+				cfg := node{"name": "test", "type": kind, "server": "front.example.org", "port": n["port"], "password": "demo", "uuid": user, "sni": "wrong.example.org"}
+				if tc.skip {
+					cfg["skip-cert-verify"] = true
+				}
+				if tc.fp != "" {
+					cfg["fingerprint"] = tc.fp
+				}
+				peer, err := buildQUIC(cfg, serverDialer{}, func(d serverDialer) C.Dialer { return localTransport{d} })
+				if err != nil {
+					t.Fatal(tc.name, err)
+				}
+				create := peer.makeClient
+				peer.makeClient = func(string) (C.ProxyAdapter, error) { return create("127.0.0.1") }
+				peer.resolve = func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil
+				}
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				conn, err := peer.DialContext(ctx, &C.Metadata{NetWork: C.TCP, Type: C.REDIR, Host: "echo.example.org", DstPort: 443})
+				cancel()
+				if conn != nil {
+					conn.Close()
+				}
+				peer.Close()
+				if tc.wantPass && err != nil {
+					t.Fatalf("%s %s: expected pass, got %v", kind, tc.name, err)
+				}
+				if !tc.wantPass && err == nil {
+					t.Fatalf("%s %s: expected failure, got nil", kind, tc.name)
+				}
+			}
+			ca.GetCertPool().AddCert(server.Certificate())
 			delete(n, "fingerprint")
 			var sockets *packetSet
 			q, e := buildQUIC(n, serverDialer{}, func(d serverDialer) C.Dialer {

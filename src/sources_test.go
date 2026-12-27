@@ -152,3 +152,109 @@ type exampleAddr string
 
 func (a exampleAddr) Network() string { return "tcp" }
 func (a exampleAddr) String() string  { return string(a) }
+
+func TestRenamePreservesScheduleIssueAndRetry(t *testing.T) {
+	a := fixture(t)
+	id := addList(t, a, "main", sample)
+	a.saved.URL = "https://example.org/sub"
+	api(t, a, "/edit", request{Source: id, Title: "main", Interval: 12}, 200)
+
+	now := time.Now().Add(13 * time.Hour)
+	calls := 0
+	download := func(_ context.Context, _ string, _ serverDialer, _ *usage) ([]byte, error) {
+		calls++
+		return nil, errors.New("offline")
+	}
+
+	a.scheduled(context.Background(), now, download)
+	if calls != 1 || a.issues[id] == "" || !a.retryAt[id].Equal(now.Add(time.Hour)) {
+		t.Fatalf("expected initial failure backoff: calls=%d issue=%q retry=%v", calls, a.issues[id], a.retryAt[id])
+	}
+
+	// Renaming title only must preserve both issue and retry schedule.
+	api(t, a, "/edit", request{Source: id, Title: "renamed", Interval: 12, Options: &downloadOptions{}}, 200)
+	if a.issues[id] == "" || !a.retryAt[id].Equal(now.Add(time.Hour)) {
+		t.Fatalf("rename cleared issue or retryAt: issue=%q retry=%v", a.issues[id], a.retryAt[id])
+	}
+	st := api(t, a, "/status", nil, 200)
+	srcView := st["Sources"].([]any)[0].(map[string]any)
+	if srcView["Title"] != "renamed" || srcView["LastError"] == "" {
+		t.Fatalf("status source view lost LastError after rename: %v", srcView)
+	}
+	report := a.support()
+	sourcesSection := report["来源"].(section)
+	if !sourcesSection["来源 1"].(section)["更新失败"].(bool) {
+		t.Fatalf("support report lost failure state after rename: %v", sourcesSection)
+	}
+
+	// Next-minute scheduler tick must still respect the 1-hour backoff.
+	a.scheduled(context.Background(), now.Add(time.Minute), download)
+	if calls != 1 {
+		t.Fatalf("rename triggered premature retry: calls=%d", calls)
+	}
+	// After 1 hour, retry fires as scheduled.
+	a.scheduled(context.Background(), now.Add(time.Hour), download)
+	if calls != 2 {
+		t.Fatalf("expected retry after 1 hour, calls=%d", calls)
+	}
+
+	// Changing download options or interval resets issue and retryAt.
+	api(t, a, "/edit", request{Source: id, Title: "renamed", Interval: 12, Options: &downloadOptions{Family: "4"}}, 200)
+	if a.issues[id] != "" || !a.retryAt[id].IsZero() {
+		t.Fatalf("expected option change to clear issue and retryAt: issue=%q retry=%v", a.issues[id], a.retryAt[id])
+	}
+}
+
+func TestCancelPreviewReleasesDraftAndRespectsConcurrentTicket(t *testing.T) {
+	a := fixture(t)
+	id := addList(t, a, "main", sample)
+	a.saved.URL = "https://example.org/sub"
+	api(t, a, "/edit", request{Source: id, Title: "main", Interval: 12}, 200)
+
+	now := time.Now()
+	a.saved.Updated = now.Add(-13 * time.Hour).Unix()
+	calls := 0
+	download := func(_ context.Context, _ string, _ serverDialer, u *usage) ([]byte, error) {
+		calls++
+		u.Total = int64(calls * 100)
+		return []byte(sample), nil
+	}
+
+	// Open preview A, then concurrent preview B from another tab.
+	pA := api(t, a, "/preview", request{Title: "draft-a", YAML: sample}, 200)
+	ticketA := pA["Ticket"].(string)
+	pB := api(t, a, "/preview", request{Title: "draft-b", YAML: sample}, 200)
+	ticketB := pB["Ticket"].(string)
+
+	// Cancelling stale ticketA must NOT clear draft B.
+	api(t, a, "/cancel", request{Ticket: ticketA}, 200)
+	if a.draft == nil || a.ticket != ticketB {
+		t.Fatalf("stale cancel cleared newer draft: draft=%v ticket=%q", a.draft, a.ticket)
+	}
+	a.scheduled(context.Background(), now, download)
+	if calls != 0 {
+		t.Fatalf("scheduler ran while active draft B remained open: calls=%d", calls)
+	}
+
+	// Cancelling active ticketB releases draft immediately so due updates run without waiting 10 minutes.
+	api(t, a, "/cancel", request{Ticket: ticketB}, 200)
+	if a.draft != nil || a.ticket != "" {
+		t.Fatalf("active cancel did not clear draft: draft=%v ticket=%q", a.draft, a.ticket)
+	}
+	a.scheduled(context.Background(), now.Add(time.Minute), download)
+	if calls != 1 {
+		t.Fatalf("scheduler did not run after draft cancel: calls=%d", calls)
+	}
+
+	// Uncancelled preview still expires after 10 minutes as fallback.
+	a.saved.Updated = now.Add(-13 * time.Hour).Unix()
+	api(t, a, "/preview", request{Title: "draft-c", YAML: sample}, 200)
+	a.scheduled(context.Background(), now.Add(9*time.Minute), download)
+	if calls != 1 {
+		t.Fatalf("uncancelled draft expired too early: calls=%d", calls)
+	}
+	a.scheduled(context.Background(), now.Add(11*time.Minute), download)
+	if calls != 2 {
+		t.Fatalf("expired draft did not release fallback: calls=%d", calls)
+	}
+}

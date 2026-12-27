@@ -270,7 +270,9 @@ func (a *app) download(ctx context.Context, src source, u *usage, fn func(contex
 		if live == nil || live.engine == nil || live.engine.adapters[live.engine.primary] == nil {
 			return nil, errors.New("请先启用全屋分流或手动代理，或选择直连更新")
 		}
-		d.via = live.engine.adapters[live.engine.status.Load().Selected]
+		_, via, releaseExit := live.engine.acquireDefault()
+		defer releaseExit()
+		d.via = via
 		if d.via == nil {
 			return nil, errors.New("当前没有可用的订阅更新出口")
 		}

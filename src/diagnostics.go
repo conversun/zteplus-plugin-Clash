@@ -64,7 +64,15 @@ func (a *app) diagnose(ctx context.Context, enabled, manual bool, warning string
 	}
 	var ms int64
 	if n != nil {
-		r, err := a.monitorProbe(ctx, n)
+		release, gateErr := a.probeGate.acquire(ctx, true, nil)
+		var r map[string]int64
+		var err error
+		if gateErr != nil {
+			err = gateErr
+		} else {
+			r, err = a.monitorProbe(ctx, n)
+			release()
+		}
 		if err != nil {
 			sample.Exit = failureStage("检测", err) + " · " + failureLabel(err)
 			add("默认出口", "warn", sample.Exit)

@@ -81,6 +81,29 @@ func parseLink(line []byte) (entry node) {
 		return nil
 	}
 	n := data[0]
+	if n["type"] == "hysteria2" {
+		// Mihomo parses multi-port authorities. PassWall also accepts mport.
+		body, _, _ := strings.Cut(string(line), "#")
+		_, query, _ := strings.Cut(body, "?")
+		values, err := url.ParseQuery(query)
+		if err != nil {
+			return nil
+		}
+		for _, pair := range [][2]string{{"mport", "ports"}, {"hopinterval", "hop-interval"}, {"hop-interval", "hop-interval"}} {
+			if x := values[pair[0]]; x != nil {
+				if len(x) != 1 {
+					return nil
+				}
+				if x[0] == "" {
+					continue // An empty template field must not erase authority ports.
+				}
+				if n[pair[1]] != nil && n[pair[1]] != x[0] {
+					return nil
+				}
+				n[pair[1]] = x[0]
+			}
+		}
+	}
 	if n["network"] == "xhttp" && !prepareXHTTPLink(line, n) {
 		return nil
 	}

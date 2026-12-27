@@ -45,6 +45,7 @@ func readUsage(header string) (u usage) {
 
 type source struct {
 	Pins           map[string]certBinding `json:",omitempty"`
+	AllowInsecure  bool                   `json:",omitempty"`
 	ID, Title, URL string
 	Options        downloadOptions
 	Catalog        catalog
@@ -63,21 +64,22 @@ type settings struct {
 	Others []source
 }
 type sourceView struct {
-	Options   downloadOptions
-	Notes     map[string]int
-	ID, Title string
-	SingBox   bool `json:",omitempty"`
-	Remote    bool
-	Updated   int64
-	Usage     usage
-	Interval  int
-	Nodes     []label
-	Skipped   int
-	LastError string
+	Options       downloadOptions
+	Notes         map[string]int
+	ID, Title     string
+	SingBox       bool `json:",omitempty"`
+	AllowInsecure bool `json:",omitempty"`
+	Remote        bool
+	Updated       int64
+	Usage         usage
+	Interval      int
+	Nodes         []label
+	Skipped       int
+	LastError     string
 }
 
 func (s source) view(issue string) sourceView {
-	return sourceView{s.Options, s.Catalog.Notes, s.ID, s.Title, s.Catalog.SingBox, s.URL != "", s.Updated, s.Usage, s.Interval, s.labels(), s.Catalog.Skipped, issue}
+	return sourceView{s.Options, s.Catalog.Notes, s.ID, s.Title, s.Catalog.SingBox, s.AllowInsecure, s.URL != "", s.Updated, s.Usage, s.Interval, s.labels(), s.Catalog.Skipped, issue}
 }
 func (s settings) all() []source {
 	if len(s.Catalog.Items) == 0 {
@@ -259,22 +261,42 @@ func (a *app) sourceAction(path string, in request) error {
 		}
 		return a.apply(s, true)
 	case "/edit":
+		previous, _ := s.find(src.ID)
 		src.Title = strings.TrimSpace(in.Title)
 		src.Interval = in.Interval
 		if in.Options != nil {
 			src.Options = *in.Options
 		}
-		previous, _ := s.find(src.ID)
+		if in.AllowInsecure != nil {
+			src.AllowInsecure = *in.AllowInsecure
+		}
 		s = s.put(src)
-		if src.Options.Family != previous.Options.Family && (s.ID == src.ID || s.Plan.references(src.ID)) {
+		optionsChanged := src.Options != previous.Options
+		intervalChanged := src.Interval != previous.Interval
+		insecureChanged := src.AllowInsecure != previous.AllowInsecure
+		if (src.Options.Family != previous.Options.Family || insecureChanged) && (s.ID == src.ID || s.Plan.references(src.ID) || s.poolUsesSource(s.Plan, src.ID)) {
 			if err := a.apply(s, true); err != nil {
 				return err
 			}
-			delete(a.issues, src.ID)
-			delete(a.retryAt, src.ID)
+			if optionsChanged || intervalChanged {
+				delete(a.issues, src.ID)
+				delete(a.retryAt, src.ID)
+			}
 			return nil
 		}
+		if err := a.storeOnly(s); err != nil {
+			return err
+		}
+		if optionsChanged || intervalChanged {
+			delete(a.issues, src.ID)
+			delete(a.retryAt, src.ID)
+		}
+		return nil
 	case "/remove":
+		removingActiveExit := false
+		if h := a.health(); h != nil && h.Selected.Source == src.ID {
+			removingActiveExit = true
+		}
 		if src.ID == s.ID {
 			if s.Policy.Enabled || s.Manual.Enabled {
 				return errors.New("请先切换到其他来源或暂停所有代理")
@@ -287,6 +309,15 @@ func (a *app) sourceAction(path string, in request) error {
 			}
 		} else {
 			s.Others = slices.DeleteFunc(slices.Clone(s.Others), func(v source) bool { return v.ID == src.ID })
+		}
+		if removingActiveExit && (s.Policy.Enabled || s.Manual.Enabled) {
+			s.cleanStars()
+			if err := a.apply(s, true); err != nil {
+				return err
+			}
+			delete(a.issues, src.ID)
+			delete(a.retryAt, src.ID)
+			return nil
 		}
 	}
 	if err := a.storeOnly(s); err != nil {
@@ -320,13 +351,52 @@ func (a *app) storeOnly(s settings) error {
 	a.warning = ""
 	a.serial.Add(1)
 	a.draft = nil
+	a.ticket = ""
+	a.expires = time.Time{}
+	a.syncPool(s)
 	return nil
 }
 func (a *app) commitSource(src source, choice string) error {
 	s := a.saved.put(src)
-	if old, ok := a.saved.find(src.ID); ok && old.Options.Family == src.Options.Family && reflect.DeepEqual(old.Catalog.Items, src.Catalog.Items) &&
+	if old, ok := a.saved.find(src.ID); ok && old.Options.Family == src.Options.Family && old.AllowInsecure == src.AllowInsecure && reflect.DeepEqual(old.Catalog.Items, src.Catalog.Items) &&
 		(s.ID != src.ID || choice == "" || choice == s.Policy.Choice) {
 		return a.storeOnly(s)
+	}
+	poolAffected := s.Plan.isPool() && (s.poolUsesSource(s.Plan, src.ID) || s.ID == src.ID)
+	if poolAffected {
+		if s.Plan.Pool.Mode == "picks" {
+			kept := make([]pick, 0, len(s.Plan.Pool.Picks))
+			for _, v := range s.Plan.Pool.Picks {
+				if v.Source != src.ID || src.get(v.Name) != nil {
+					kept = append(kept, v)
+				}
+			}
+			poolCopy := *s.Plan.Pool
+			poolCopy.Picks = kept
+			s.Plan.Pool = &poolCopy
+		}
+		s.cleanStars()
+		cands := s.poolCandidates(s.Plan)
+		if len(cands) == 0 {
+			return errors.New("更新后自动优选候选为空，已保留原配置")
+		}
+		if s.ID == src.ID && choice != "" && slices.Contains(cands, pick{src.ID, choice}) {
+			s.Policy.Choice = choice
+		} else if !slices.Contains(cands, s.primary()) {
+			var err error
+			s, err = s.activate(cands[0].Source, cands[0].Name)
+			if err != nil {
+				return err
+			}
+		}
+		activeExit := pick{}
+		if h := a.health(); h != nil {
+			activeExit = h.Selected
+		}
+		if livePoolAdaptersUnchanged(a.saved, s, cands, activeExit) {
+			return a.storeOnly(s)
+		}
+		return a.apply(s, true)
 	}
 	if s.ID != src.ID {
 		if s.Plan.references(src.ID) {
@@ -373,6 +443,8 @@ func (a *app) scheduled(ctx context.Context, now time.Time, download func(contex
 	a.mu.Lock()
 	if now.After(a.expires) {
 		a.draft = nil
+		a.ticket = ""
+		a.expires = time.Time{}
 	}
 	if a.draft != nil {
 		a.mu.Unlock()

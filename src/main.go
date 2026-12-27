@@ -46,7 +46,14 @@ type app struct {
 	lan                                        string
 	manual                                     *manualServer
 	rootsLoaded                                bool
+	probeGate                                  *probeGate
 	monitorProbe                               func(context.Context, node) (map[string]int64, error)
+	crossProbe                                 func(context.Context, node) (map[string]int64, error)
+	poolBuilder                                func(node, C.Dialer) (C.ProxyAdapter, error)
+	nowFunc                                    func() time.Time
+	poolIdleTimeout                            time.Duration
+	poolSwitchCooldown                         time.Duration
+	poolRoundBudget                            time.Duration
 	current                                    atomic.Pointer[live]
 	pool                                       pool
 	hits, bypass, failed, opened, active       atomic.Int64
@@ -73,8 +80,40 @@ type app struct {
 	stopping                                   bool
 }
 
+func (a *app) now() time.Time {
+	if a != nil && a.nowFunc != nil {
+		return a.nowFunc()
+	}
+	return time.Now()
+}
+
+func (a *app) buildPoolAdapter(n node, d C.Dialer) (C.ProxyAdapter, error) {
+	if a != nil && a.poolBuilder != nil {
+		return a.poolBuilder(n, d)
+	}
+	return makeProxy(n, d)
+}
+
+func (a *app) syncPool(s settings) {
+	st := a.current.Load()
+	if st != nil && st.engine != nil && st.engine.pool != nil {
+		st.engine.pool.sync(s)
+	}
+}
+
+func (a *app) poolView() poolSnapshot {
+	a.mu.Lock()
+	s := a.saved
+	a.mu.Unlock()
+	st := a.current.Load()
+	if st == nil || st.engine == nil || st.engine.pool == nil {
+		return poolSnapshot{Active: false}
+	}
+	return st.engine.pool.snapshot(s)
+}
+
 func newApp(upstream, file string) *app {
-	a := &app{upstream: upstream, file: file, slots: make(chan struct{}, fallbackSlots), lookups: make(chan struct{}, 64), slow: make(chan struct{}, 1)}
+	a := &app{upstream: upstream, file: file, probeGate: newProbeGate(), slots: make(chan struct{}, fallbackSlots), lookups: make(chan struct{}, 64), slow: make(chan struct{}, 1)}
 	a.dial = serverDialer{resolver: &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, network, upstream)
 	}}}
@@ -82,6 +121,8 @@ func newApp(upstream, file string) *app {
 	a.saved.Policy.Builtin = true
 	a.saved.Policy.Mode = "community"
 	a.monitorProbe = a.probe
+	a.crossProbe = a.probeCross
+	a.poolBuilder = makeProxy
 	a.started = time.Now()
 	// Do not accept a stale tab's serial after a service restart.
 	a.serial.Store(a.started.UnixMilli())
@@ -123,9 +164,11 @@ func (a *app) apply(s settings, save bool) error {
 	}
 	var monitor context.Context
 	if (next.proxy != nil || s.Manual.Enabled) && s.Plan.Auto != "" {
-		if prior := a.current.Load(); prior != nil && prior.engine != nil && prior.engine.adapters[prior.engine.primary] != nil && prior.engine.primary == s.primary() && prior.engine.plan.Backup == s.Plan.Backup {
-			previous := prior.engine.status.Load()
-			next.engine.status.Store(&health{Selected: previous.Selected, Reason: "重新检测中"})
+		if !s.Plan.isPool() {
+			if prior := a.current.Load(); prior != nil && prior.engine != nil && prior.engine.adapters[prior.engine.primary] != nil && prior.engine.primary == s.primary() && prior.engine.plan.Backup == s.Plan.Backup && !prior.engine.plan.isPool() {
+				previous := prior.engine.status.Load()
+				next.engine.status.Store(&health{Selected: previous.Selected, Reason: "重新检测中"})
+			}
 		}
 		monitor, next.engine.stop = context.WithCancel(context.Background())
 	}
@@ -137,6 +180,8 @@ func (a *app) apply(s settings, save bool) error {
 	a.saved = s
 	a.serial.Add(1)
 	a.draft = nil
+	a.ticket = ""
+	a.expires = time.Time{}
 	a.warning = ""
 
 	return nil
@@ -189,6 +234,10 @@ type label struct {
 	TLS                string `json:",omitempty"`
 	TLSName            string `json:",omitempty"`
 	Pinned             bool   `json:",omitempty"`
+	PinRev             int    `json:",omitempty"`
+	Insecure           bool   `json:",omitempty"`
+	CanSetName         bool   `json:",omitempty"`
+	PortHopping        bool   `json:",omitempty"`
 	Name, Kind, Family string
 	VerifyRequired     bool `json:",omitempty"`
 }
@@ -210,17 +259,21 @@ func labels(cat catalog) []label {
 		}
 		l := label{Name: name, Kind: kind, Family: family, VerifyRequired: slices.Contains(cat.VerifyRequired, i)}
 		l.describeTLS(n)
+		l.PortHopping = n["type"] == "hysteria2" && n["ports"] != nil
 		r = append(r, l)
 	}
 	return r
 }
 
 type request struct {
+	CertName                                 string
 	Fingerprint                              string
 	ClearPin                                 bool
+	AllowInsecure                            *bool
 	Enable, Rotate                           bool
 	Options                                  *downloadOptions
 	Plan                                     *plan
+	Start                                    *pick
 	Client                                   string
 	Connection                               int64
 	URL, YAML, Ticket, Domain, Title, Source string
@@ -294,10 +347,16 @@ func (a *app) action(r *http.Request) (any, error) {
 	if a.stopping {
 		return nil, net.ErrClosed
 	}
-	if in.Serial != 0 && in.Serial != a.serial.Load() && r.URL.Path != "/pause" {
+	if in.Serial != 0 && in.Serial != a.serial.Load() && r.URL.Path != "/pause" && r.URL.Path != "/cancel" {
 		return nil, errors.New("配置有更新，请刷新后再操作")
 	}
 	switch r.URL.Path {
+	case "/cancel":
+		if in.Ticket != "" && a.draft != nil && a.ticket == in.Ticket {
+			a.draft = nil
+			a.ticket = ""
+			a.expires = time.Time{}
+		}
 	case "/pin":
 		if err := a.setPin(in); err != nil {
 			return nil, err
@@ -309,9 +368,30 @@ func (a *app) action(r *http.Request) (any, error) {
 			return nil, errors.New("缺少策略设置")
 		}
 		s := a.saved
+		if in.Start != nil && in.Start.Name != "" {
+			var err error
+			s, err = s.activate(in.Start.Source, in.Start.Name)
+			if err != nil {
+				return nil, err
+			}
+		}
 		s.Plan = *in.Plan
+		if s.Plan.isPool() && len(s.poolCandidates(s.Plan)) < 2 {
+			return nil, errors.New("启用多节点延迟优选至少需要 2 个候选节点")
+		}
 		if err := a.apply(s, true); err != nil {
 			return nil, err
+		}
+	case "/pool/scan":
+		st := a.current.Load()
+		if st == nil || st.engine == nil || st.engine.pool == nil {
+			return nil, errors.New("当前未启用多节点延迟优选")
+		}
+		st.engine.pool.requestScan(in.Enable)
+	case "/pool/stop":
+		st := a.current.Load()
+		if st != nil && st.engine != nil && st.engine.pool != nil {
+			st.engine.pool.stopRound()
 		}
 	case "/favorite":
 		s := a.saved
@@ -320,10 +400,37 @@ func (a *app) action(r *http.Request) (any, error) {
 			return nil, errors.New("找不到节点")
 		}
 		s.Favorites = slices.Clone(s.Favorites)
+		removed := false
 		if i := slices.Index(s.Favorites, v); i >= 0 {
 			s.Favorites = slices.Delete(s.Favorites, i, i+1)
+			removed = true
 		} else {
 			s.Favorites = append(s.Favorites, v)
+		}
+		if s.Plan.isPool() && s.Plan.Pool.Mode == "favorites" {
+			cands := s.poolCandidates(s.Plan)
+			if len(cands) == 0 {
+				return nil, errors.New("移除最后一个候选前，请先切回固定出口或补选节点")
+			}
+			needApply := false
+			if removed && v == s.primary() {
+				var err error
+				s, err = s.activate(cands[0].Source, cands[0].Name)
+				if err != nil {
+					return nil, err
+				}
+				needApply = true
+			} else if removed {
+				if h := a.health(); h != nil && h.Selected == v {
+					needApply = true
+				}
+			}
+			if needApply {
+				if err := a.apply(s, true); err != nil {
+					return nil, err
+				}
+				break
+			}
 		}
 		if err := a.storeOnly(s); err != nil {
 			return nil, err
@@ -371,12 +478,15 @@ func (a *app) action(r *http.Request) (any, error) {
 	case "/pause":
 		// Pausing must not depend on reconstructing any adapter, or on
 		// persistent storage having enough free space for the next config.
+		a.probeGate.cancelBackground()
 		if a.saved.Policy.Enabled || a.saved.Manual.Enabled {
 			a.saved.Manual.Enabled = false
 			a.updateManual(a.saved.Manual, nil)
 			a.publish(&live{})
 			a.saved.Policy.Enabled = false
 			a.draft = nil
+			a.ticket = ""
+			a.expires = time.Time{}
 			a.serial.Add(1)
 			if err := persist(a.file, a.saved); err != nil {
 				a.events.record(errorEvent, "暂停", "已暂停但写入失败，重启可能恢复")
@@ -462,6 +572,11 @@ func (a *app) networkAction(ctx context.Context, path string, in request) (any, 
 		if !ok || src.get(in.Policy.Choice) == nil {
 			return nil, errors.New("请先选择要测试的节点")
 		}
+		release, err := a.probeGate.acquire(ctx, true, nil)
+		if err != nil {
+			return nil, err
+		}
+		defer release()
 		return a.monitorProbe(context.WithValue(ctx, probeFamily{}, src.Options.Family), src.get(in.Policy.Choice))
 	}
 }
@@ -495,6 +610,9 @@ func (a *app) web(w http.ResponseWriter, r *http.Request) {
 			since, _ := strconv.ParseUint(r.URL.Query().Get("since"), 10, 64)
 			page, _ := a.events.read(time.Now(), since)
 			_ = json.NewEncoder(w).Encode(page)
+			return
+		case "/pool":
+			_ = json.NewEncoder(w).Encode(a.poolView())
 			return
 		case "/support":
 			defer a.reports.Add(-1)

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -25,6 +26,12 @@ const maxSource = 2 << 20
 
 // Manual or opt-in scheduled HTTPS checks use a separate, short-lived adapter.
 func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
+	return a.probeTarget(ctx, n, "www.gstatic.com", "/generate_204")
+}
+func (a *app) probeCross(ctx context.Context, n node) (map[string]int64, error) {
+	return a.probeTarget(ctx, n, crossCheckTargetHost, "/generate_204")
+}
+func (a *app) probeTarget(ctx context.Context, n node, target, path string) (map[string]int64, error) {
 	d := a.dial
 	d.family, _ = ctx.Value(probeFamily{}).(string)
 	var observed atomic.Int32
@@ -34,13 +41,15 @@ func (a *app) probe(ctx context.Context, n node) (map[string]int64, error) {
 		return nil, e
 	}
 	defer p.Close()
-	return probeAdapter(ctx, p, &observed)
+	return probeAdapterTarget(ctx, p, &observed, target, path)
 }
 func probeAdapter(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32) (map[string]int64, error) {
+	return probeAdapterTarget(ctx, p, observed, "www.gstatic.com", "/generate_204")
+}
+func probeAdapterTarget(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32, target, path string) (map[string]int64, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	started := time.Now()
-	const target = "www.gstatic.com"
 	c, e := p.DialContext(ctx, &C.Metadata{Host: target, DstPort: 443, NetWork: C.TCP, Type: C.REDIR})
 	if e != nil {
 		return nil, fmt.Errorf("连接节点 · %w", transportError(e, "节点连接或认证失败，请检查节点参数与网络"))
@@ -53,9 +62,9 @@ func probeAdapter(ctx context.Context, p C.ProxyAdapter, observed *atomic.Int32)
 	_ = c.SetDeadline(deadline)
 	link := tls.Client(c, &tls.Config{ServerName: target, RootCAs: ca.GetCertPool(), MinVersion: tls.VersionTLS12})
 	if e = link.HandshakeContext(ctx); e != nil {
-		return nil, fmt.Errorf("经节点访问 www.gstatic.com · %w", transportError(e, "TLS 握手失败，请检查出口连通性"))
+		return nil, fmt.Errorf("经节点访问 %s · %w", target, transportError(e, "TLS 握手失败，请检查出口连通性"))
 	}
-	if _, e = io.WriteString(link, "GET /generate_204 HTTP/1.1\r\nHost: "+target+"\r\nConnection: close\r\n\r\n"); e != nil {
+	if _, e = io.WriteString(link, "GET "+path+" HTTP/1.1\r\nHost: "+target+"\r\nConnection: close\r\n\r\n"); e != nil {
 		return nil, errors.New("测试请求未发送成功")
 	}
 	var prefix [13]byte
@@ -150,6 +159,9 @@ func fetch(ctx context.Context, addr string, d serverDialer, quota *usage) ([]by
 var allowed = map[string]bool{}
 
 func init() {
+	for _, key := range []string{"ports", "hop-interval", "name-cert-verify"} {
+		allowed[key] = true
+	}
 	for _, key := range strings.Fields("name type server port username password cipher uuid alterId global-padding authenticated-length tls servername sni alpn flow encryption network client-fingerprint fingerprint ws-opts grpc-opts reality-opts http-opts h2-opts xhttp-opts plugin plugin-opts headers obfs obfs-password up down token congestion-controller udp-relay-mode") {
 		allowed[key] = true
 	}
@@ -217,6 +229,29 @@ func parseCatalog(raw []byte) (catalog, error) {
 		name, _ := n["name"].(string)
 		server, _ := n["server"].(string)
 		port, err := strconv.Atoi(fmt.Sprint(n["port"]))
+		adjustedInterval := false
+		if kind == "hysteria2" {
+			ports, interval, first, ok := hopSettings(n)
+			if !ok {
+				out.Notes["字段无效或不兼容"]--
+				out.Notes[badHops]++
+				continue
+			}
+			delete(n, "ports")
+			delete(n, "hop-interval")
+			if ports != "" {
+				n["ports"] = ports
+				if interval != "" {
+					n["hop-interval"], adjustedInterval = effectiveHopInterval(interval)
+				}
+				if n["port"] == nil || err == nil && port == 0 {
+					port, err = first, nil
+				}
+			}
+		} else if kind != "tuic" {
+			delete(n, "ports")
+			delete(n, "hop-interval")
+		}
 		if name == "" || len(name) > 180 || err != nil || port < 1 || port > 65535 {
 			continue
 		}
@@ -250,6 +285,8 @@ func parseCatalog(raw []byte) (catalog, error) {
 			continue
 		}
 		if plug := n["plugin"]; plug != nil && plug != "" && plug != "obfs" && plug != "v2ray-plugin" {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["不支持的插件"]++
 			continue
 		}
 		if network := n["network"]; network == "xhttp" || n["xhttp-opts"] != nil {
@@ -259,12 +296,28 @@ func parseCatalog(raw []byte) (catalog, error) {
 				continue
 			}
 		} else if network != nil && network != "" && network != "ws" && network != "tcp" && network != "grpc" && network != "http" && network != "h2" {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["不支持的传输方式"]++
 			continue
 		}
-		if n["dialer-proxy"] != nil || n["private-key"] != nil || n["certificate"] != nil {
+		if n["dialer-proxy"] != nil {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["不支持链式出站"]++
+			continue
+		}
+		if n["private-key"] != nil || n["certificate"] != nil {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes["不兼容的 TLS 或证书配置"]++
 			continue
 		}
 		verifyRequired := strings.EqualFold(fmt.Sprint(n["skip-cert-verify"]), "true")
+		if v := n["name-cert-verify"]; v == nil || v == "" {
+			delete(n, "name-cert-verify")
+		} else if name, ok := v.(string); !ok || !supportsPin(n) || !validCertName(name) {
+			out.Notes["字段无效或不兼容"]--
+			out.Notes[badCertName]++
+			continue
+		}
 		for k := range n {
 			if !allowed[k] {
 				delete(n, k)
@@ -290,6 +343,9 @@ func parseCatalog(raw []byte) (catalog, error) {
 				n["cipher"] = "auto"
 			}
 		}
+		if adjustedInterval {
+			out.Notes[hopIntervalNotice]++
+		}
 		if verifyRequired {
 			out.VerifyRequired = append(out.VerifyRequired, len(out.Items))
 			out.Notes["已忽略跳过证书校验的请求"]++
@@ -304,13 +360,38 @@ func parseCatalog(raw []byte) (catalog, error) {
 	}
 	if len(out.Items) == 0 {
 		for reason, count := range out.Notes {
-			if count == out.Skipped && (strings.HasPrefix(reason, "XHTTP") || reason == errFingerprint.Error()) {
-				return out, errors.New(reason)
+			if count == out.Skipped && (strings.HasPrefix(reason, "XHTTP") || reason == errFingerprint.Error() || reason == badCertName || reason == badHops) {
+				return out, fmt.Errorf("%s（共 %d 个）", reason, count)
 			}
+		}
+		if detail := skipSummary(out.Notes); detail != "" {
+			return out, errors.New("未找到支持的节点：" + detail)
 		}
 		return out, errors.New("未找到支持的节点，请检查协议、名称、服务器和端口")
 	}
 	return out, nil
+}
+
+func skipSummary(notes map[string]int) string {
+	grouped := make(map[string]int, len(notes))
+	for k, n := range notes {
+		if n > 0 {
+			grouped[noteName(k)] += n
+		}
+	}
+	if len(grouped) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(grouped))
+	for k := range grouped {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s %d 个", k, grouped[k]))
+	}
+	return strings.Join(parts, "、")
 }
 
 func makeProxy(n node, d C.Dialer) (proxy C.ProxyAdapter, err error) {

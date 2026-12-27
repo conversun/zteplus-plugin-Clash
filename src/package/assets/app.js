@@ -97,7 +97,18 @@ let matched = [],
   filtered = [],
   latencies = new Map(), failures = new Map();
 const active = () => nodes.find((n) => n.current);
-const key = (n) => JSON.stringify([n.src.ID, n.src.Updated, n.Name, n.TLS]);
+const key = (n) =>
+  JSON.stringify([
+    n.src.ID,
+    n.src.Updated,
+    n.Name,
+    n.TLS || "",
+    n.TLSName || "",
+    !!n.Pinned,
+    n.PinRev || 0,
+    !!n.Insecure,
+    n.src.Options?.Family || "",
+  ]);
 const api = async (url, data) => {
   const slow = ["preview", "probe", "diagnose"].includes(url);
   const controller = slow ? new AbortController() : null;
@@ -300,7 +311,10 @@ function renderManual() {
   }
   set("manualAddr", m.Host + " · 端口 " + m.Port);
   const exit = state.Plan.ManualExit;
+  const manualNode = exit?.Name ? fromPick(exit) : actual();
   set("manualTarget", exit?.Name ? "固定出口 · " + targetLabel(exit) : "跟随默认出口");
+  set("manualRisk", exit?.Name ? "固定出口未校验节点证书" : "跟随的默认出口未校验节点证书");
+  $("manualRisk").hidden = !manualNode?.Insecure;
   set("manualUser", "SOCKS5 / HTTP　用户名 " + m.User);
   set("manualState", m.Enabled ? "已开启 · " + m.Client : "未开启");
   $("manualState").className = "badge " + (m.Enabled ? "green" : "muted");
@@ -427,6 +441,10 @@ async function poll() {
 }
 async function write(path, data, msg, fromRules = false) {
   await api(path, data);
+  if (path === "pin") {
+    const node = nodes.find(n => n.src.ID === data.Source && n.Name === data.Policy.Choice);
+    if (node) for (const cache of [latencies, observed, connected, failures]) cache.delete(key(node));
+  }
   if (fromRules) { dirty = false; set("ruleImportResult", ""); }
   if (draft) closeImport();
   await refresh();
@@ -512,8 +530,10 @@ function renderList() {
           '">' +
           (n.starred ? "★" : "☆") +
           "</button></div>" +
-          '</div><div class="row">' +
+          '</div><div class="row wrap">' +
           tag(n.Kind.toUpperCase(), "teal") +
+          (n.PortHopping ? tag("端口跳跃") : "") +
+          (n.Insecure ? tag("未校验节点证书", "amber") : "") +
           (n.Family ? tag(n.Family) : "") +
           "<small>" +
           esc(n.region) +
@@ -522,7 +542,7 @@ function renderList() {
           "</small></div>" +
           (n.TLS ? '<div class="row between wrap"><small>' + esc(n.TLS) + ' · ' + esc(n.TLSName) + '</small><button class="text" data-pin="' + i + '">证书设置</button></div>' : "") +
           (connected.has(key(n)) ? '<small>取得出站连接 ' + esc(connected.get(key(n))) + ' ms · 下方为 HTTPS 204 总耗时</small>' : "") +
-          (n.VerifyRequired ? '<small class="amber">该节点要求跳过校验，岚路仍会验证证书</small>' : "") +
+          (n.VerifyRequired && !n.Insecure ? '<small class="amber">该节点要求跳过校验，岚路仍会验证证书</small>' : "") +
           (failures.has(key(n)) ? '<small class="hint amber probeError">' + esc(failures.get(key(n))) + "</small>" : "") +
           '<div class="row between"><span class="tiny ' +
           tone(n) +
@@ -569,7 +589,14 @@ async function test(n) {
     observed.set(key(n), r.IPVersion);
     show(r.Millis);
   } catch (e) {
-    if (e.name !== "AbortError") failures.set(key(n), e.message || "节点测试未完成");
+    if (e.name !== "AbortError") {
+      let message = e.message || "节点测试未完成";
+      if (!n.Insecure && n.CanSetName && message.startsWith("连接节点 · TLS 证书与域名不匹配"))
+        message += "。若服务商确认校验名称与 SNI 不同，可在「证书设置」填写已核实的名称，或核实风险后在「订阅 → 设置」仅对此来源允许跳过节点证书校验。";
+      else if (!n.Insecure && message.startsWith("连接节点 · TLS 证书链不受信任"))
+        message += "。若确认服务商使用自签证书，可在核实风险后前往「订阅 → 设置」仅对此来源允许跳过节点证书校验。";
+      failures.set(key(n), message);
+    }
     show(e.name === "AbortError" ? "已取消" : "测试失败");
     if (!batch) throw e;
   }
@@ -578,6 +605,7 @@ $("testCurrent").onclick = () => task(() => test(actual()));
 let pinEdit;
 function closePin() {
   pinEdit = null;
+  $("certName").value = "";
   $("pinValue").value = "";
   $("pinPanel").hidden = true;
 }
@@ -586,9 +614,11 @@ function savePin(clear) {
     if (!pinEdit || pinEdit.Serial !== state.Serial)
       throw Error("配置有更新，请重新打开证书设置");
     const Fingerprint = clear ? "" : $("pinValue").value.trim();
-    if (!clear && !Fingerprint) throw Error("请填写已核实的 SHA-256 证书指纹");
-    await write("pin", { ...pinEdit, Fingerprint, ClearPin: clear },
-      clear ? "已恢复来源的证书设置" : "已保存，新连接将校验证书指纹。请重新测试节点");
+    const CertName = clear || $("certNameRow").hidden ? "" : $("certName").value.trim();
+    if (!clear && !Fingerprint && !CertName) throw Error("请填写已核实的证书信息");
+    if (Fingerprint && CertName) throw Error("证书校验名称和指纹只能填写一项");
+    await write("pin", { ...pinEdit, Fingerprint, CertName, ClearPin: clear },
+      clear ? "已恢复来源的证书设置" : "证书设置已保存，对新连接生效。请重新测试节点");
     closePin();
   });
 }
@@ -604,9 +634,10 @@ $("list").onclick = (e) => {
     pinEdit = { Serial: state.Serial, Source: n.src.ID, Policy: { Choice: n.Name } };
     set("pinName", n.src.Title + " / " + n.Name);
     set("pinMode", n.TLS + " · " + n.TLSName);
+    $("certNameRow").hidden = !n.CanSetName;
     $("pinClear").hidden = !n.Pinned;
     $("pinPanel").hidden = false;
-    $("pinValue").focus();
+    $(n.CanSetName ? "certName" : "pinValue").focus();
     return;
   }
   if (b.dataset.star != null) {
@@ -706,6 +737,7 @@ function renderLibrary() {
         "</h2>" +
         tag(s.Remote ? "在线订阅" : "本地导入", "teal") +
         (s.SingBox ? tag("sing-box JSON", "blue") : "") +
+        (s.AllowInsecure ? tag("未校验节点证书", "amber") : "") +
         (s.ID === state.Current ? tag("当前来源", "blue") : "") +
         "</div><small>" +
         s.Nodes.length +
@@ -721,12 +753,14 @@ function renderLibrary() {
     }).join("") ||
     '<div class="empty card">暂无订阅，点击上方「添加订阅」开始。</div>';
 }
-function closeImport() {
+function closeImport(release = false) {
+  const ticket = release ? draft?.Ticket : "";
   draft = null;
   replacement = "";
   $("importer").hidden = true;
   $("candidate").replaceChildren();
   for (const id of ["url", "yaml", "file", "title"]) $(id).value = "";
+  if (ticket && state) api("cancel", { Ticket: ticket }).catch(() => {});
 }
 function chooseKind(k) {
   kind = k;
@@ -738,7 +772,7 @@ function chooseKind(k) {
 for (const b of all("[data-kind]"))
   b.onclick = () => chooseKind(b.dataset.kind);
 function addSource(src) {
-  closeImport();
+  closeImport(true);
   navigate("sources");
   notice("");
   replacement = src?.ID || "";
@@ -756,7 +790,7 @@ for (const b of all("[data-add]"))
   b.onclick = () => {
     if (!busy && state) addSource();
   };
-$("cancel").onclick = closeImport;
+$("cancel").onclick = () => closeImport(true);
 $("file").onchange = async () => {
   const f = $("file").files[0];
   if (!f) return;
@@ -804,7 +838,7 @@ async function preview(data) {
   const choice = $("choice");
   choice.replaceChildren(
     ...s.Nodes.map(
-      (n) => new Option(n.Name + " · " + n.Kind.toUpperCase() + (n.TLS ? " · " + n.TLS + " · " + n.TLSName : "") + (n.VerifyRequired ? " · 强制验证证书" : ""), n.Name),
+      (n) => new Option(n.Name + " · " + n.Kind.toUpperCase() + (n.PortHopping ? " · 端口跳跃" : "") + (n.TLS ? " · " + n.TLS + " · " + n.TLSName : "") + (n.VerifyRequired ? " · 强制验证证书" : ""), n.Name),
     ),
   );
   if (missing) choice.add(new Option("请手动选定新节点", ""), 0);
@@ -881,12 +915,27 @@ $("library").onclick = (e) => {
         (s.Remote
           ? '<label>自动更新<select id="interval"><option value="0">关闭</option><option value="12">每 12 小时</option><option value="24">每 24 小时</option><option value="72">每 72 小时</option></select></label>'
           : "") +
-        '</div><div id="editOptions" class="stack"></div><div class="row"><button class="btn primary" data-action="apply">保存设置</button><button class="btn" data-action="cancel">取消</button></div>';
+        '</div><div id="editOptions" class="stack"></div>' +
+        '<label class="row between inset"><span>允许跳过节点证书校验（仅此来源）</span><input class="toggle" type="checkbox" id="allowInsecure"></label>' +
+        '<small>默认关闭，不跟随订阅设置。仅作用于此来源未单独绑定证书或校验名称的节点；订阅下载与测速站仍强制校验。开启后不再验证节点身份，存在中间人风险。</small>' +
+        '<div class="inset stack" id="insecureConfirm" hidden>' +
+        '<small class="amber">确认开启后，全屋经此来源出站的新连接将跳过节点 TLS 证书校验。仅建议在确认节点使用自签或中转错配证书时开启。</small>' +
+        '<div class="row wrap"><button class="btn danger" data-action="applyInsecure">确认开启并保存</button><button class="btn" data-action="cancelInsecure">取消</button></div>' +
+        '</div>' +
+        '<div class="row"><button class="btn primary" data-action="apply">保存设置</button><button class="btn" data-action="cancel">取消</button></div>';
       downloadForm($("editOptions"), s.Options, !s.Remote);
       $("rename").value = s.Title;
       if (s.Remote) $("interval").value = s.Interval;
+      $("allowInsecure").checked = !!s.AllowInsecure;
+      $("allowInsecure").onchange = () => {
+        if (!$("allowInsecure").checked) $("insecureConfirm").hidden = true;
+      };
       return;
     case "apply":
+      if (!s.AllowInsecure && $("allowInsecure").checked) {
+        $("insecureConfirm").hidden = false;
+        return;
+      }
       return task(() =>
         write(
           "edit",
@@ -894,11 +943,30 @@ $("library").onclick = (e) => {
             Source,
             Title: $("rename").value,
             Options: readOptions($("editOptions")),
+            AllowInsecure: $("allowInsecure").checked,
             Interval: s.Remote ? Number($("interval").value) : 0,
           },
           "已保存来源设置",
         ),
       );
+    case "applyInsecure":
+      return task(() =>
+        write(
+          "edit",
+          {
+            Source,
+            Title: $("rename").value,
+            Options: readOptions($("editOptions")),
+            AllowInsecure: true,
+            Interval: s.Remote ? Number($("interval").value) : 0,
+          },
+          "已保存设置（此来源节点已允许跳过证书校验）",
+        ),
+      );
+    case "cancelInsecure":
+      $("allowInsecure").checked = false;
+      $("insecureConfirm").hidden = true;
+      return;
     case "remove":
       if (state.Current === Source && (state.Policy.Enabled || state.Manual.Enabled))
         return notice("请先切换到其他来源或暂停所有代理", true);
@@ -1103,6 +1171,55 @@ const targetLabel = (p) => {
   return n ? n.src.Title + " / " + n.Name : "未选择";
 };
 const autoText = { "": "手动选择", fallback: "故障切换", fastest: "延迟优选" };
+const poolModeText = { picks: "手动勾选", favorites: "跟随收藏", source: "指定订阅" };
+function splitKeywordsJS(raw) {
+  const seen = new Set();
+  const out = [];
+  for (const tok of String(raw || "").replace(/[,，|;；\r\n\t]+/g, " ").split(/\s+/)) {
+    const k = tok.trim().toLowerCase();
+    if (k && !seen.has(k)) {
+      seen.add(k);
+      out.push(k);
+    }
+  }
+  return out;
+}
+function matchPoolNameJS(name, inc, exc) {
+  const lower = String(name || "").toLowerCase();
+  for (const ex of exc) if (lower.includes(ex)) return false;
+  if (!inc.length) return true;
+  return inc.some((k) => lower.includes(k));
+}
+const pickKey = (srcID, name) => JSON.stringify([srcID, name]);
+function resolvePoolNodes(poolCfg) {
+  if (!poolCfg) return { included: [], excluded: [] };
+  if (poolCfg.Mode === "picks") {
+    const set = new Set((poolCfg.Picks || []).map((p) => pickKey(p.Source, p.Name)));
+    return {
+      included: nodes.filter((n) => set.has(pickKey(n.src.ID, n.Name))),
+      excluded: [],
+    };
+  }
+  if (poolCfg.Mode === "favorites") {
+    return {
+      included: nodes.filter((n) => n.starred),
+      excluded: [],
+    };
+  }
+  if (poolCfg.Mode === "source") {
+    const allSrc = nodes.filter((n) => n.src.ID === poolCfg.Source);
+    const inc = splitKeywordsJS(poolCfg.Include);
+    const exc = splitKeywordsJS(poolCfg.Exclude);
+    const included = [];
+    const excluded = [];
+    for (const n of allSrc) {
+      if (matchPoolNameJS(n.Name, inc, exc)) included.push(n);
+      else excluded.push(n);
+    }
+    return { included, excluded };
+  }
+  return { included: [], excluded: [] };
+}
 const symbols = {
   google: "G",
   ai: "AI",
@@ -1134,29 +1251,38 @@ function renderExtras() {
   if (nodes.some((n) => n.region === prior)) region.value = prior;
   const p = state.Plan;
   $("routeStrip").innerHTML = state.Categories.map(
-    (g) =>
-      '<button data-edit="' +
-      esc(g.ID) +
-      '">' +
-      mark(g) +
-      "<span><b>" +
-      esc(g.Title) +
-      "</b><small>" +
-      esc(p.Groups[g.ID]?.Name || "跟随默认") +
-      "</small></span></button>",
+    (g) => {
+      const grpNode = fromPick(p.Groups[g.ID]);
+      return (
+        '<button data-edit="' +
+        esc(g.ID) +
+        '">' +
+        mark(g) +
+        "<span><b>" +
+        esc(g.Title) +
+        "</b><small>" +
+        esc(p.Groups[g.ID]?.Name || "跟随默认") +
+        (grpNode?.Insecure ? " · 未校验证书" : "") +
+        "</small></span></button>"
+      );
+    },
   ).join("");
   set(
     "primaryRoute",
     "主节点　" + (active() ? targetLabel(toPick(active())) : "尚未选择"),
   );
+  const insecureDevices = Object.values(p.Devices).filter(
+    (v) => fromPick(v)?.Insecure,
+  ).length;
   set(
     "summary",
-    autoText[p.Auto] +
+    (p.Auto === "fastest" && p.Pool ? "多节点延迟优选（" + (poolModeText[p.Pool.Mode] || "") + "）" : autoText[p.Auto]) +
       "　·　" +
       Object.keys(p.Groups).length +
       " 个独立策略组　·　" +
       Object.keys(p.Devices).length +
-      " 台指定设备",
+      " 台指定设备" +
+      (insecureDevices ? "　·　" + insecureDevices + " 台设备出口未校验证书" : ""),
   );
   if (!planDirty) resetPlan();
   else if (basePlan !== JSON.stringify(p))
@@ -1193,6 +1319,7 @@ function renderHealth() {
       esc(n.Name) +
       '</h3><div class="row wrap">' +
       tag(n.Kind.toUpperCase(), "teal") +
+      (n.Insecure ? tag("未校验节点证书", "amber") : "") +
       tag(n.Family || "域名") +
       tag(p.Enabled ? ({global:"全域名代理",outside:"国内直连",community:"社区代理列表"}[p.Mode] || "旧版指定域名") : state.Manual.Enabled ? "手动代理" : "待启用", p.Enabled || state.Manual.Enabled ? "blue" : "muted") +
       "</div>"
@@ -1204,8 +1331,45 @@ function renderHealth() {
     : "<small>尚未导入</small>";
 
   const h = stats?.Serial === state.Serial ? stats?.Health : null;
+  const isPool = state.Plan.Auto === "fastest" && !!state.Plan.Pool;
+  $("poolSummary").hidden = !isPool;
+  if (!isPool) $("poolRankPanel").hidden = true;
   $("autoResult").hidden = !state.Plan.Auto;
-  if (state.Plan.Auto) {
+  if (isPool) {
+    const running = p.Enabled || state.Manual.Enabled;
+    const poolRes = resolvePoolNodes(state.Plan.Pool);
+    const total = h?.PoolTotal ?? poolRes.included.length;
+    const tested = h?.PoolTested ?? 0;
+    const alive = h?.PoolAlive ?? 0;
+    const stateLabel = !running
+      ? "全屋分流已暂停"
+      : h?.PoolState || "等待首次检测";
+    set("poolStateLabel", "延迟优选 · " + stateLabel);
+    set(
+      "poolCounts",
+      "候选 " + total + " · 已测 " + tested + " · 近期可用 " + alive,
+    );
+    const noteParts = [];
+    if (h?.PrimaryMS >= 0) noteParts.push("当前出口 " + h.PrimaryMS + " ms");
+    if (h?.LastSwitchAt && h?.LastSwitchReason)
+      noteParts.push("最近切换 " + date(h.LastSwitchAt) + "（" + h.LastSwitchReason + "）");
+    else if (running && h && !h.InitialDone && total > 1)
+      noteParts.push("首次检测未完成，当前仅在已测节点中优选");
+    set("poolSwitchNote", noteParts.join("　·　") || "自动检测仅影响默认出口新连接");
+    $("poolScanNow").disabled = !running;
+    $("poolStopBtn").hidden = !running || !h?.Probing;
+    const msg = !running
+      ? "分流暂停，自动检测已停止"
+      : stateLabel +
+        "　·　候选 " +
+        total +
+        " · 已测 " +
+        tested +
+        " · 近期可用 " +
+        alive +
+        (h?.Checked ? "　·　" + date(h.Checked) : "");
+    set("autoResult", msg);
+  } else if (state.Plan.Auto) {
     const timing = (x) => (x < 0 ? "失败" : x + " ms");
     const msg = !p.Enabled && !state.Manual.Enabled
       ? "分流暂停，自动检测已停止"
@@ -1226,7 +1390,136 @@ function renderHealth() {
         "</small>",
     );
   }
+  renderRisk();
 }
+function renderRisk() {
+  const el = $("riskAlert");
+  if (!state) {
+    el.hidden = true;
+    return;
+  }
+  const insecureSources = state.Sources.filter((s) => s.AllowInsecure);
+  if (!insecureSources.length) {
+    el.hidden = true;
+    el.textContent = "";
+    return;
+  }
+  const p = state.Policy;
+  const plan = state.Plan || {};
+  const groups = plan.Groups || {};
+  const devices = plan.Devices || {};
+  const mainNode = actual();
+  const manualNode = plan.ManualExit?.Name ? fromPick(plan.ManualExit) : mainNode;
+  set("manualRisk", plan.ManualExit?.Name ? "固定出口未校验节点证书" : "跟随的默认出口未校验节点证书");
+  $("manualRisk").hidden = !manualNode?.Insecure;
+  const groupHits = (state.Categories || []).filter((g) => fromPick(groups[g.ID])?.Insecure).length;
+  const deviceHits = Object.values(devices).filter((v) => fromPick(v)?.Insecure).length;
+  const poolInsecureCount =
+    plan.Auto === "fastest" && plan.Pool
+      ? resolvePoolNodes(plan.Pool).included.filter((n) => n.Insecure).length
+      : 0;
+  const activeHits = [];
+  const configuredHits = [];
+  if (mainNode?.Insecure) (p.Enabled ? activeHits : configuredHits).push("默认出口");
+  if (groupHits) (p.Enabled ? activeHits : configuredHits).push(groupHits + " 个策略组");
+  if (deviceHits) (p.Enabled ? activeHits : configuredHits).push(deviceHits + " 台指定设备");
+  if (manualNode?.Insecure && (state.Manual.Enabled || plan.ManualExit?.Name))
+    (state.Manual.Enabled ? activeHits : configuredHits).push(plan.ManualExit?.Name ? "手动固定出口" : "手动代理出口");
+  const lines = ["风险提示：" + insecureSources.length + " 个来源已开启跳过节点证书校验。"];
+  if (activeHits.length) lines.push("当前已启用出口配置命中：" + activeHits.join("、") + "。");
+  if (configuredHits.length) lines.push("未启用出口配置另已选：" + configuredHits.join("、") + "。");
+  if (poolInsecureCount > 0)
+    lines.push("延迟优选候选范围包含 " + poolInsecureCount + " 个未校验节点证书的候选（仅当切换至对应节点时生效）。");
+  if (!activeHits.length && !configuredHits.length && !poolInsecureCount)
+    lines.push("当前使用中的出口均未命中该配置。");
+  el.innerHTML = lines.map((line) => "<div>" + esc(line) + "</div>").join("");
+  el.hidden = false;
+}
+async function loadPoolRank() {
+  const data = await api("pool");
+  if (!data.Active) {
+    $("poolRankPanel").hidden = true;
+    return;
+  }
+  $("poolRankPanel").hidden = false;
+  set(
+    "poolRankMeta",
+    "状态：" +
+      (data.State || "—") +
+      "　·　候选 " +
+      data.Total +
+      " · 已测 " +
+      data.Tested +
+      " · 近期可用 " +
+      data.Alive +
+      (data.Cooling ? " · 冷却 " + data.Cooling : "") +
+      (data.Checked ? "　·　最近检测 " + date(data.Checked) : ""),
+  );
+  const statusMap = {
+    current: ["当前", "blue"],
+    ok: ["可用", "green"],
+    stale: ["已过期", "muted"],
+    cooldown: ["冷却中", "amber"],
+    failed: ["失败", "amber"],
+    untested: ["未测", "muted"],
+  };
+  $("poolRankList").innerHTML =
+    (data.Rows || [])
+      .map((r) => {
+        const [label, color] = statusMap[r.Status] || ["未知", "muted"];
+        const metricText =
+          r.Millis >= 0
+            ? r.Millis + " ms"
+            : r.Status === "cooldown"
+              ? "跳过 " + r.CooldownLeft + " 轮"
+              : r.FailReason || "尚未测试";
+        return (
+          '<div class="poolRow"><div><b>' +
+          esc(r.Name) +
+          '</b> <small class="muted">' +
+          esc(r.SourceTitle || "") +
+          "</small>" +
+          (r.Insecure ? " " + tag("未校验证书", "amber") : "") +
+          '</div><div class="row wrap">' +
+          tag(label, color) +
+          "<small>" +
+          esc(metricText) +
+          (r.Checked ? " · " + esc(date(r.Checked)) : "") +
+          "</small></div></div>"
+        );
+      })
+      .join("") || '<small class="muted">暂无候选节点</small>';
+}
+$("poolScanNow").onclick = () =>
+  task(async () => {
+    await api("pool/scan", { Enable: false });
+    await poll();
+    if (!$("poolRankPanel").hidden) await loadPoolRank();
+    notice("已触发立即检测");
+  });
+$("poolFullScan").onclick = () =>
+  task(async () => {
+    await api("pool/scan", { Enable: true });
+    await poll();
+    await loadPoolRank();
+    notice("已开始全量检测");
+  });
+$("poolStopBtn").onclick = () =>
+  task(async () => {
+    await api("pool/stop", {});
+    await poll();
+    if (!$("poolRankPanel").hidden) await loadPoolRank();
+    notice("已停止本轮检测");
+  });
+$("poolRankBtn").onclick = () =>
+  task(async () => {
+    await loadPoolRank();
+    $("poolRankPanel").scrollIntoView({ block: "nearest" });
+  });
+$("poolRankRefresh").onclick = () => task(loadPoolRank);
+$("poolRankClose").onclick = () => {
+  $("poolRankPanel").hidden = true;
+};
 function options(el, p, empty, excludeMain = false) {
   el.replaceChildren(new Option(empty, ""));
   for (const n of nodes) {
@@ -1289,14 +1582,145 @@ function resetPlan() {
   for (const [ip, v] of Object.entries(p.Devices)) addDevice(ip, v);
   $("autoMode").value = p.Auto;
   $("minutes").value = p.Minutes || 3;
+  $("poolScope").value = p.Auto === "fastest" && p.Pool ? p.Pool.Mode : "two";
+  $("poolSource").replaceChildren(
+    ...state.Sources.map((s) => new Option(s.Title + "（" + s.Nodes.length + "）", s.ID)),
+  );
+  if (p.Pool?.Source && state.Sources.some((s) => s.ID === p.Pool.Source)) {
+    $("poolSource").value = p.Pool.Source;
+  } else if (state.Current) {
+    $("poolSource").value = state.Current;
+  }
+  $("poolInclude").value = p.Pool?.Include || "";
+  $("poolExclude").value = p.Pool?.Exclude || "";
+  $("poolPickSearch").value = "";
+  poolSelectedSet = new Set(
+    (p.Pool?.Mode === "picks" ? p.Pool.Picks || [] : []).map((x) =>
+      pickKey(x.Source, x.Name),
+    ),
+  );
   options($("manualExit"), p.ManualExit, "跟随默认出口");
   options($("backup"), p.Backup, "请选择备用节点", true);
+  renderPoolPickList();
+  updatePoolEditor();
   markDirty(false);
 }
+let poolSelectedSet = new Set();
+function readDraftPool() {
+  if ($("autoMode").value !== "fastest") return null;
+  const scope = $("poolScope").value;
+  if (scope === "two") return null;
+  if (scope === "picks") {
+    const Picks = nodes
+      .filter((n) => poolSelectedSet.has(pickKey(n.src.ID, n.Name)))
+      .map(toPick);
+    return { Mode: "picks", Picks };
+  }
+  if (scope === "favorites") return { Mode: "favorites" };
+  return {
+    Mode: "source",
+    Source: $("poolSource").value,
+    Include: $("poolInclude").value.trim(),
+    Exclude: $("poolExclude").value.trim(),
+  };
+}
+function renderPoolPickList() {
+  const q = $("poolPickSearch").value.trim().toLowerCase();
+  const list = nodes.filter(
+    (n) =>
+      !q ||
+      n.Name.toLowerCase().includes(q) ||
+      n.src.Title.toLowerCase().includes(q),
+  );
+  $("poolPickList").innerHTML =
+    list
+      .map((n) => {
+        const id = pickKey(n.src.ID, n.Name);
+        return (
+          '<label><input type="checkbox" data-pool-pick="' +
+          esc(id) +
+          '"' +
+          (poolSelectedSet.has(id) ? " checked" : "") +
+          " /><span>" +
+          esc(n.src.Title + " / " + n.Name) +
+          (n.Insecure ? " · 未校验证书" : "") +
+          "</span></label>"
+        );
+      })
+      .join("") || '<small class="muted">没有匹配的节点</small>';
+  set("poolPicksCount", "已选 " + poolSelectedSet.size + " 个");
+}
+function updatePoolEditor() {
+  const mode = $("autoMode").value;
+  const isFastest = mode === "fastest";
+  $("poolScopeRow").hidden = !isFastest;
+  const scope = isFastest ? $("poolScope").value : "two";
+  const isMulti = isFastest && scope !== "two";
+  $("backupRow").hidden = isMulti;
+  $("poolConfig").hidden = !isMulti;
+  $("poolPicksBox").hidden = scope !== "picks";
+  $("poolFavBox").hidden = scope !== "favorites";
+  $("poolSourceBox").hidden = scope !== "source";
+  if (!isMulti) return;
+  const draftPool = readDraftPool();
+  const { included, excluded } = resolvePoolNodes(draftPool);
+  set("poolPicksCount", "已选 " + poolSelectedSet.size + " 个");
+  set(
+    "poolPreviewSummary",
+    "候选预览：入选 " + included.length + " 个" + (excluded.length ? "，排除 " + excluded.length + " 个" : ""),
+  );
+  const sampleNames = (arr) =>
+    arr
+      .slice(0, 12)
+      .map((n) => n.src.Title + " / " + n.Name)
+      .join("、") + (arr.length > 12 ? " 等共 " + arr.length + " 个" : "");
+  set(
+    "poolPreviewIncluded",
+    included.length ? "入选：" + sampleNames(included) : "入选：暂无符合条件的节点（至少需要 2 个）",
+  );
+  set(
+    "poolPreviewExcluded",
+    excluded.length ? "排除：" + sampleNames(excluded) : "",
+  );
+  const startEl = $("poolStart");
+  const prevVal = startEl.value;
+  startEl.replaceChildren();
+  for (const n of included) {
+    startEl.add(
+      new Option(n.src.Title + " / " + n.Name, JSON.stringify(toPick(n))),
+    );
+  }
+  const curPick = active() ? JSON.stringify(toPick(active())) : "";
+  if (prevVal && Array.from(startEl.options).some((o) => o.value === prevVal)) {
+    startEl.value = prevVal;
+  } else if (curPick && Array.from(startEl.options).some((o) => o.value === curPick)) {
+    startEl.value = curPick;
+  } else if (startEl.options.length > 0) {
+    startEl.selectedIndex = 0;
+  }
+}
+$("poolPickSearch").oninput = () => renderPoolPickList();
+$("poolPickList").onchange = (e) => {
+  const cb = e.target.closest("[data-pool-pick]");
+  if (!cb) return;
+  const id = cb.dataset.poolPick;
+  if (cb.checked) poolSelectedSet.add(id);
+  else poolSelectedSet.delete(id);
+  updatePoolEditor();
+  markDirty();
+};
+$("poolFillExclude").onclick = () => {
+  $("poolExclude").value = "剩余 流量 到期 官网 公告 倍率";
+  updatePoolEditor();
+  markDirty();
+};
 function markDirty(value = true) {
   planDirty = value;
-  $("minutes").disabled = !$("autoMode").value;
-  $("backup").disabled = !$("autoMode").value;
+  const mode = $("autoMode").value;
+  const isMulti = mode === "fastest" && $("poolScope").value !== "two";
+  $("minutes").disabled = !mode;
+  $("backup").disabled = !mode || isMulti;
+  updatePoolEditor();
   $("savePlan").disabled = !value;
   set("unsaved", value ? "修改尚未生效" : "设置已保存");
   set(
@@ -1307,7 +1731,10 @@ function markDirty(value = true) {
       " 组已指定节点",
   );
 }
-$("strategy").oninput = () => markDirty();
+$("strategy").oninput = (e) => {
+  if (e.target.id === "poolPickSearch") return;
+  markDirty();
+};
 $("addDevice").onclick = () => {
   if ($("devices").childElementCount >= 32)
     return notice("最多 32 台设备", true);
@@ -1322,7 +1749,14 @@ $("savePlan").onclick = () =>
       throw Error("策略已在其他页面更新，请点击还原后重新编辑");
     const p = { Auto: $("autoMode").value, Minutes: Number($("minutes").value), Groups: {}, Devices: {} };
     if ($("manualExit").value) p.ManualExit = JSON.parse($("manualExit").value);
-    if (p.Auto) {
+    let Start;
+    if (p.Auto === "fastest" && $("poolScope").value !== "two") {
+      p.Pool = readDraftPool();
+      const { included } = resolvePoolNodes(p.Pool);
+      if (included.length < 2) throw Error("启用多节点延迟优选至少需要 2 个候选节点");
+      if (!$("poolStart").value) throw Error("请先指定候选池内的启动节点");
+      Start = JSON.parse($("poolStart").value);
+    } else if (p.Auto) {
       if (!$("backup").value) throw Error("请选择备用节点");
       p.Backup = JSON.parse($("backup").value);
     }
@@ -1336,7 +1770,7 @@ $("savePlan").onclick = () =>
         throw Error("请检查设备地址是否有效或重复");
       p.Devices[ip] = JSON.parse(row.querySelector("select").value || "{}");
     }
-    await api("plan", { Plan: p });
+    await api("plan", Start ? { Plan: p, Start } : { Plan: p });
     planDirty = false;
     if (draft) closeImport();
     await refresh();

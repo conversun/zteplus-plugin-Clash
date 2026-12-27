@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -132,6 +134,41 @@ func sbStrings(x any) ([]string, bool) {
 	}
 	return values, true
 }
+func sbHops(s node) (string, string, int, bool) {
+	var parts []string
+	if v, present := s["server_ports"]; present {
+		var ok bool
+		parts, ok = sbStrings(v)
+		if !ok || len(parts) > 28 {
+			return "", "", 0, false
+		}
+	}
+	for i, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return "", "", 0, false
+		}
+		parts[i] = strings.ReplaceAll(part, ":", "-")
+	}
+	interval := ""
+	for _, key := range []string{"hop_interval", "hop_interval_max"} {
+		if v := s[key]; v != nil && v != "" {
+			d, err := time.ParseDuration(sbString(v))
+			if len(parts) == 0 || err != nil || d <= 0 || d%time.Second != 0 || key == "hop_interval_max" && interval == "" {
+				return "", "", 0, false
+			}
+			if interval != "" {
+				interval += "-"
+			}
+			interval += strconv.FormatInt(int64(d/time.Second), 10)
+		}
+	}
+	if len(parts) == 0 {
+		// Some templates emit [] for a fixed port. The caller checks server_port.
+		return "", "", 0, true
+	}
+	return hopSettings(node{"type": "hysteria2", "ports": strings.Join(parts, ","), "hop-interval": interval})
+}
+
 func sbHeaders(v any) (node, bool) {
 	headers, ok := v.(node)
 	if !ok {
@@ -187,6 +224,18 @@ func singBoxNode(s node) (node, string) {
 	}
 	server := sbString(s["server"])
 	port, ok := sbInt(s["server_port"], 65535)
+	var ports, interval string
+	if kind == "hysteria2" {
+		var first int
+		var valid bool
+		ports, interval, first, valid = sbHops(s)
+		if !valid {
+			return nil, badHops
+		}
+		if first != 0 && (s["server_port"] == nil || ok && port == 0) {
+			port, ok = first, true
+		}
+	}
 	if !ok || port == 0 || server == "" {
 		return nil, sbInvalid
 	}
@@ -299,7 +348,13 @@ func singBoxNode(s node) (node, string) {
 				n["udp-relay-mode"] = v
 			}
 		case "hysteria2":
-			keys += " up_mbps down_mbps obfs"
+			keys += " up_mbps down_mbps obfs server_ports hop_interval hop_interval_max"
+			if ports != "" {
+				n["ports"] = ports
+				if interval != "" {
+					n["hop-interval"] = interval
+				}
+			}
 			for _, key := range []string{"up", "down"} {
 				if v := s[key+"_mbps"]; v != nil {
 					mb, ok := sbInt(v, 1000000)

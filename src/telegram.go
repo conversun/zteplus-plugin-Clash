@@ -72,6 +72,8 @@ func (a *app) relayTelegram(c net.Conn, dest netip.AddrPort, directDial func(con
 		defer a.release(s)
 	}
 	var p C.ProxyAdapter
+	releaseExit := func() {}
+	defer func() { releaseExit() }()
 	via := "Telegram IP · 直连"
 	if s != nil && s.proxy != nil && s.engine != nil {
 		e := s.engine
@@ -80,7 +82,11 @@ func (a *app) relayTelegram(c net.Conn, dest netip.AddrPort, directDial func(con
 			target, reason := a.deviceRoute(e.plan, client, group, e.status.Load().Selected)
 			via = "Telegram IP · " + reason
 			if target != (pick{}) {
-				p = e.adapters[target]
+				if reason == "默认出口" {
+					_, p, releaseExit = e.acquireDefault()
+				} else {
+					p = e.adapters[target]
+				}
 				if p == nil {
 					a.failed.Add(1)
 					return

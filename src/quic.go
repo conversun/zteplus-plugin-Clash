@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,8 +19,82 @@ import (
 
 func init() { resolver.DisableIPv6 = false }
 
+const badHops = "Hysteria2 端口范围或跳跃间隔无效"
+const hopIntervalNotice = "已将不足 5 秒的跳跃间隔调至 5 秒"
+
+// Mihomo expands each range on peer creation, counting overlaps more than once.
+// Check the total without allocating a port table for each imported node.
+func hopRange(s string, max uint64) (uint64, uint64, bool) {
+	left, right, pair := strings.Cut(s, "-")
+	if !pair {
+		right = left
+	}
+	a, err1 := strconv.ParseUint(strings.TrimSpace(left), 10, 64)
+	b, err2 := strconv.ParseUint(strings.TrimSpace(right), 10, 64)
+	return a, b, err1 == nil && err2 == nil && a > 0 && a <= b && b <= max
+}
+
+func hopSettings(n node) (ports, interval string, first int, ok bool) {
+	if n["ports"] == nil && n["hop-interval"] == nil {
+		return "", "", 0, true
+	}
+	if n["type"] != "hysteria2" {
+		return
+	}
+	if v := n["ports"]; v != nil {
+		ports = strings.TrimSpace(fmt.Sprint(v))
+	}
+	if len(ports) > 4096 {
+		return
+	}
+	if ports == "" {
+		return "", "", 0, true // no hop timer for a fixed port
+	}
+	ports = strings.ReplaceAll(ports, "/", ",")
+	total, groups := uint64(0), 0
+	for s := range strings.SplitSeq(ports, ",") {
+		a, b, valid := hopRange(s, 65535)
+		if !valid || groups >= 28 || total+b-a+1 > 65535 {
+			return
+		}
+		if groups == 0 {
+			first = int(a)
+		}
+		total += b - a + 1
+		groups++
+	}
+	if v := n["hop-interval"]; v != nil {
+		interval = strings.TrimSpace(fmt.Sprint(v))
+		if interval == "0" {
+			interval = ""
+		}
+		if interval != "" {
+			if _, _, valid := hopRange(interval, uint64((1<<63-1)/time.Second)); !valid {
+				return
+			}
+		}
+	}
+	return ports, interval, first, true
+}
+
+// Apply Mihomo's minimum only after validating the original range. Otherwise
+// a reversed interval such as 4-2 would become a seemingly valid 5-5.
+func effectiveHopInterval(interval string) (string, bool) {
+	start, end, ok := hopRange(interval, uint64((1<<63-1)/time.Second))
+	if !ok || start >= 5 {
+		return interval, false
+	}
+	if end <= 5 {
+		return "5", true
+	}
+	return "5-" + strconv.FormatUint(end, 10), true
+}
+
 func validQUIC(n node) bool {
-	if n["realm-opts"] != nil || n["ports"] != nil || n["disable-sni"] == true || n["ip"] != nil {
+	if n["realm-opts"] != nil || n["disable-sni"] == true || n["ip"] != nil {
+		return false
+	}
+	if _, _, _, ok := hopSettings(n); !ok {
 		return false
 	}
 	password, _ := n["password"].(string)
@@ -165,7 +240,7 @@ func buildQUIC(n node, sd serverDialer, transport func(serverDialer) C.Dialer) (
 			return nil, errQUIC
 		}
 
-		opt.SkipCertVerify = false
+		opt.SkipCertVerify = n["skip-cert-verify"] == true && opt.Fingerprint == "" && opt.NameCertVerify == ""
 		if opt.SNI == "" {
 			opt.SNI = host
 		}
@@ -193,7 +268,7 @@ func buildQUIC(n node, sd serverDialer, transport func(serverDialer) C.Dialer) (
 			return nil, errQUIC
 		}
 
-		opt.SkipCertVerify = false
+		opt.SkipCertVerify = n["skip-cert-verify"] == true && opt.Fingerprint == "" && opt.NameCertVerify == ""
 		opt.DisableSni = false
 		if opt.SNI == "" {
 			opt.SNI = host
