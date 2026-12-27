@@ -288,7 +288,7 @@ func TestSourceAllowInsecureHandshake(t *testing.T) {
 
 	a := fixture(t)
 	defer a.shutdown()
-	id := addList(t, a, "main", "proxies: [{name: test, type: http, server: node.example.org, port: 443, tls: true, sni: wrong.example.org, skip-cert-verify: true}]")
+	id := addList(t, a, "main", "proxies: [{name: test, type: http, server: node.example.org, port: 443, tls: true, sni: example.com, skip-cert-verify: true}]")
 
 	dialOnce := func(n node) error {
 		c, err := net.DialTimeout("tcp", s.Listener.Addr().String(), 2*time.Second)
