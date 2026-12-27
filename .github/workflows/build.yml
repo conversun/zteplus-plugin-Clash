@@ -4,6 +4,11 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Verify a published tag (e.g. v0.3.4), or leave empty to build'
+        type: string
+        required: false
   release:
     types: [published]
 
@@ -11,7 +16,8 @@ permissions:
   contents: read
 
 jobs:
-  check:
+  build-and-test:
+    if: github.event_name != 'workflow_dispatch' || inputs.release_tag == ''
     runs-on: ubuntu-latest
     timeout-minutes: 25
     defaults:
@@ -40,6 +46,14 @@ jobs:
         run: |
           bash -n src/package/bin/run.sh
           node --check src/package/assets/app.js
+          node --check tools/smoke.cjs
+          unformatted=$(gofmt -l src)
+          if [[ -n "$unformatted" ]]; then
+            echo "Run gofmt on these files:"
+            echo "$unformatted"
+            exit 1
+          fi
+          GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go -C src vet -mod=readonly -tags integration ./...
           go -C src vet -mod=readonly -tags integration ./...
           go -C src test -mod=readonly -race -tags integration -count=1 ./...
       - name: Build and check unsigned ARM64 package
@@ -52,20 +66,70 @@ jobs:
           path: plugin/dist/unsigned/
           if-no-files-found: error
           retention-days: 7
-      - name: Verify published files against the pinned publisher key
-        if: github.event_name == 'release'
+
+  verify-release:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.release_tag }}
+    steps:
+      - name: Check release tag
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Expected vX.Y.Z"; exit 1; }
+      - name: Check out publisher key and release history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Read manifest from the requested tag
+        run: |
+          ref="refs/tags/$TAG"
+          git rev-parse --verify "$ref^{commit}"
+          path=src/package/manifest.json
+          if ! git cat-file -e "$ref:$path" 2>/dev/null; then
+            path=package/manifest.json
+          fi
+          git show "$ref:$path" > expected.json
+      - name: Check out the RPKG verifier
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: MiohalationM/zteplus
+          ref: 374ea90080f820ccd57a701039c206c0da0a1baa
+          path: zteplus
+          sparse-checkout: tools
+          persist-credentials: false
+      - name: Download published files
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --dir published --pattern lanroute-arm64.rpkg --pattern lanroute.pub --pattern SHA256SUMS.txt
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir published \
+            --pattern lanroute-arm64.rpkg --pattern lanroute.pub --pattern SHA256SUMS.txt
+      - name: Verify published files against the pinned publisher key
+        run: |
           cmp lanroute.pub published/lanroute.pub
-          (cd published && sha256sum --check SHA256SUMS.txt)
-          python3 -I ../zteplus/tools/verify_rpkg.py --in published/lanroute-arm64.rpkg --pub lanroute.pub
-          python3 - <<'PY'
-          import json, os, tarfile
-          with tarfile.open("published/lanroute-arm64.rpkg") as t:
-              m = json.load(t.extractfile("manifest.json"))
-          assert m["id"] == "lanroute" and m["arch"] == "arm64"
-          assert os.environ["GITHUB_REF_NAME"] == "v" + m["version"]
-          assert m["revision"] == json.load(open("src/package/manifest.json"))["revision"]
+          python3 -I zteplus/tools/verify_rpkg.py --in published/lanroute-arm64.rpkg --pub lanroute.pub > verified.json
+          cat verified.json
+          python3 -I - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          expected = json.loads(Path("expected.json").read_text())
+          verified = json.loads(Path("verified.json").read_text())
+          key_hash = hashlib.sha256(Path("lanroute.pub").read_bytes()).hexdigest()
+          checksums = Path("published/SHA256SUMS.txt").read_text().splitlines()
+          files = [f"{verified['package_sha256']}  lanroute-arm64.rpkg", f"{key_hash}  lanroute.pub"]
+          if sorted(checksums) != sorted(files):
+              raise SystemExit("Published checksums do not match the package and key")
+          tag = os.environ["TAG"]
+          if verified["signature_status"] != "verified" or tag != "v" + verified["version"]:
+              raise SystemExit("Signature or version mismatch")
+          if verified["id"] != "lanroute" or verified["arch"] != "arm64":
+              raise SystemExit("Unexpected package ID or architecture")
+          for field in ("id", "arch", "version", "revision"):
+              if verified[field] != expected[field]:
+                  raise SystemExit(f"{field} differs from {tag}")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              print(f"### Verified {tag} · ARM64 · revision {verified['revision']}", file=summary)
+              print(f"SHA-256 `{verified['package_sha256']}`", file=summary)
           PY
